@@ -1,48 +1,49 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+} from 'react';
 import { workflow } from './api';
 import { DestinationHeader } from './DestinationHeader';
 import { pullRequestSummary } from './destinations';
 import { formatGap } from './HostChip';
-import { shouldIgnoreLinkClick } from './linkActions';
+import { refreshLinkedPr, useLinkedPr } from './mentionedPrs';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { PR_GROUPS, prGroup, prSegments, type PrGroup } from './prGroups';
 import { followPrIndex, type PrIndex } from './prIndex';
-import { gatingChecks, prMergeTokens } from './prMergeTokens';
-import { PrMergeState } from './PrMergeState';
-import { CopyValue, refreshDetailsNow } from './ThreadHeader';
+import { prMergeTokens } from './prMergeTokens';
+import { PrInspector } from './PrInspector';
+import { refreshDetailsNow } from './ThreadHeader';
 import { PrIcon, pullRequestStatus } from './ThreadPullRequests';
-import { Timestamp } from './Timestamp';
 import type { PullRequest } from './types';
 
 /** Rows drawn before "Show more", and how many each press adds. */
 export const PR_PAGE = 100;
 
+/** The selected pull request's panel: its width, kept between launches, and its bounds. */
+const DETAIL_KEY = 'river-pilot-prs-detail';
+const DETAIL_WIDTH = 520;
+const DETAIL_MIN = 360;
+const DETAIL_MAX = 900;
+const clampDetail = (width: number) =>
+  Math.round(Math.max(DETAIL_MIN, Math.min(DETAIL_MAX, width)));
+
+/** The chip of a row whose merge state has no words of its own: by its group, or how it ended. */
+const chipTone = (group: PrGroup | undefined, state: string) =>
+  group === 'ready'
+    ? 'passed'
+    : group === 'blocked'
+      ? 'failed'
+      : state === 'MERGED'
+        ? 'merged'
+        : state === 'CLOSED'
+          ? 'closed'
+          : 'unknown';
+
 const keyOf = (pr: PullRequest) => `${pr.threadId} ${pr.url}`;
-
-/** The dot a check's result is drawn with. */
-const checkDots: Record<NonNullable<PullRequest['checkDetails']>[number]['state'], string> = {
-  passed: 'connected',
-  failed: 'failed',
-  pending: 'waiting',
-  skipped: 'idle',
-  cancelled: 'idle',
-};
-
-function checksSummary(pr: PullRequest): string {
-  const details = pr.checkDetails ?? [];
-  const gating = gatingChecks(pr);
-  if (gating.some((check) => check.state === 'failed')) return 'failed';
-  if (gating.some((check) => check.state === 'pending')) return 'pending';
-  if (
-    pr.checks === 'passed' &&
-    details.some(
-      (check) =>
-        check.required === false && (check.state === 'failed' || check.state === 'pending'),
-    )
-  )
-    return 'required passed';
-  return pr.checks;
-}
 
 /**
  * The Pull requests destination: every thread's pull requests, the open ones
@@ -63,6 +64,15 @@ export function PullRequestsPage({
   const [limit, setLimit] = useState(PR_PAGE);
   const [busy, setBusy] = useState<string>();
   const list = useRef<HTMLDivElement>(null);
+  const columns = useRef<HTMLDivElement>(null);
+  const [detailWidth, setDetailWidth] = useState(() =>
+    clampDetail(Number(localStorage.getItem(DETAIL_KEY)) || DETAIL_WIDTH),
+  );
+  const resizeDetail = (width: number) => {
+    const next = clampDetail(width);
+    setDetailWidth(next);
+    localStorage.setItem(DETAIL_KEY, String(next));
+  };
   useEffect(
     () =>
       followPrIndex(
@@ -199,7 +209,14 @@ export function PullRequestsPage({
           {title}
         </span>
         <span className="prs-state">
-          {tokens.length ? tokens.map((token) => token.label).join(' · ') : status.label}
+          {(tokens.length
+            ? tokens
+            : [{ label: status.label, tone: chipTone(group, pr.state) }]
+          ).map((token) => (
+            <span key={token.label} className={`thread-prs-row-status ${token.tone}`}>
+              {token.label}
+            </span>
+          ))}
         </span>
       </div>
     );
@@ -239,7 +256,11 @@ export function PullRequestsPage({
           {busy === 'refresh' ? 'Refreshing…' : 'Refresh'}
         </button>
       </div>
-      <div className="prs-columns">
+      <div
+        ref={columns}
+        className="prs-columns"
+        style={{ '--prs-detail': `${detailWidth}px` } as CSSProperties}
+      >
         <div
           ref={list}
           className="prs-list"
@@ -278,6 +299,35 @@ export function PullRequestsPage({
             </button>
           )}
         </div>
+        {selected && (
+          <div
+            className="prs-resizer"
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label="Resize pull request details"
+            aria-valuemin={DETAIL_MIN}
+            aria-valuemax={DETAIL_MAX}
+            aria-valuenow={detailWidth}
+            title="Drag to resize (double-click to reset)"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId) || !columns.current)
+                return;
+              resizeDetail(columns.current.getBoundingClientRect().right - event.clientX);
+            }}
+            onDoubleClick={() => resizeDetail(DETAIL_WIDTH)}
+            onKeyDown={(event) => {
+              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+              event.preventDefault();
+              event.stopPropagation();
+              resizeDetail(detailWidth + (event.key === 'ArrowLeft' ? 16 : -16));
+            }}
+          />
+        )}
         {selected && (
           <PullRequestDetail
             pr={selected}
@@ -325,157 +375,83 @@ function PullRequestDetail({
   detach(pr: PullRequest): Promise<void>;
   fail(error: unknown): void;
 }) {
-  const status = pullRequestStatus(pr, now);
-  const prUrl = safeWebUrl(pr.url);
-  const open = (url: string) => void openWebUrl(url).catch(fail);
+  // The index omits descriptions. Keep its live status and read only the missing body.
+  const previewUrl = pr.body == null ? pr.url : undefined;
+  const preview = useLinkedPr(pr.threadId, previewUrl);
+  useEffect(() => {
+    if (previewUrl) refreshLinkedPr(pr.threadId, previewUrl);
+  }, [pr.threadId, previewUrl, pr.lastCheckedAt]);
+  const stale = pullRequestStatus(pr, now).stale;
+  /** The page opens every link in the user's own browser. */
+  const open = (url: string) => {
+    const safe = safeWebUrl(url);
+    if (safe) void openWebUrl(safe).catch(fail);
+  };
   /** The thread that owns the PR: its name above, or Open thread below. */
   const openOwner = () => {
     openThread(pr.threadId);
   };
-  const checks = pr.checkDetails ?? [];
-  const summary = checksSummary(pr);
   return (
     <aside className="prs-detail" aria-label="Pull request" data-pr={keyOf(pr)}>
-      <header>
-        <PrIcon tone={status.tone} stale={status.stale} />
-        <h2>
-          {prUrl ? (
-            <a
-              className="prs-header-link"
-              href={prUrl}
-              draggable={false}
-              rel="noopener noreferrer"
-              title={`Open PR #${pr.number} on GitHub (${prUrl})`}
-              onClick={(event) => {
-                event.preventDefault();
-                if (shouldIgnoreLinkClick(event.nativeEvent)) return;
-                open(prUrl);
-              }}
+      <PrInspector
+        url={pr.url}
+        label={`#${pr.number}`}
+        state={
+          pr.state === 'MERGED'
+            ? 'merged'
+            : pr.state === 'CLOSED'
+              ? 'closed'
+              : pr.isDraft
+                ? 'draft'
+                : 'open'
+        }
+        pr={preview.pr?.body ? { ...pr, body: preview.pr.body } : pr}
+        unavailable={false}
+        nowMs={now}
+        checkedAt={pr.lastCheckedAt}
+        meta={
+          <>
+            <button
+              type="button"
+              className="thread-prs-other-thread"
+              title={`Owned by thread: ${thread}`}
+              onClick={openOwner}
             >
-              <span className="prs-number">#{pr.number}</span> {pr.title}
-            </a>
-          ) : (
-            <>
-              <span className="prs-number">#{pr.number}</span> {pr.title}
-            </>
-          )}
-        </h2>
-      </header>
-      <dl>
-        <dt>Thread</dt>
-        <dd>
-          <button type="button" className="prs-link" title={thread} onClick={openOwner}>
-            {thread}
-          </button>
-          {via &&
-            (via.known ? (
-              <>
-                <span className="muted"> · via </span>
-                <button
-                  type="button"
-                  className="prs-link"
-                  title={via.title}
-                  onClick={() => openThread(via.id)}
-                >
-                  {via.title}
-                </button>
-              </>
-            ) : (
-              <span className="muted"> · via {via.title}</span>
-            ))}
-        </dd>
-        <dt>Branch</dt>
-        <dd className="prs-branch">
-          <CopyValue label="PR branch" value={pr.headRefName} fail={fail} /> → {pr.baseRefName}
-        </dd>
-        <dt>State</dt>
-        <dd>
-          {pr.state === 'OPEN' && prMergeTokens(pr).length ? (
-            <PrMergeState pr={pr} fail={fail} />
-          ) : (
-            status.label
-          )}
-        </dd>
-        <dt>Checked</dt>
-        <dd>
-          <Timestamp at={pr.lastCheckedAt} />
-          {status.stale && ' · Stale'}
-        </dd>
-      </dl>
-      <section className="prs-checks" aria-label="Checks">
-        <h3>
-          Checks
-          {summary && <span>{summary}</span>}
-        </h3>
-        {checks.length ? (
-          <ul>
-            {checks.map((check, at) => {
-              const checkUrl = safeWebUrl(check.link);
-              const requirementTitle =
-                typeof check.required === 'boolean'
-                  ? check.required
-                    ? 'Required check'
-                    : 'Optional check'
-                  : undefined;
-              return (
-                <li key={`${check.name}:${at}`} data-check={check.state}>
-                  <span className={`status-dot ${checkDots[check.state]}`} aria-hidden="true" />
-                  {checkUrl ? (
-                    <a
-                      className="prs-link"
-                      href={checkUrl}
-                      rel="noopener noreferrer"
-                      title={`${check.name}\n${checkUrl}`}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        open(checkUrl);
-                      }}
-                    >
-                      {check.name}
-                    </a>
-                  ) : (
-                    <span title={check.name}>{check.name}</span>
-                  )}
-                  <span className="prs-check-result" title={requirementTitle}>
-                    {check.state}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="muted">No checks are listed by name.</p>
-        )}
-      </section>
-      <div className="prs-actions">
-        <button
-          type="button"
-          disabled={!prUrl}
-          title={prUrl}
-          onClick={() => {
-            if (prUrl) open(prUrl);
-          }}
-        >
-          Open on GitHub
-        </button>
-        <CopyValue label="PR URL" value={pr.url} fail={fail}>
-          Copy URL
-        </CopyValue>
-        <button type="button" onClick={openOwner}>
-          Open thread
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          aria-label={`Detach PR #${pr.number}`}
-          title="Remove this attachment from River Pilot. The GitHub PR is unchanged."
-          onClick={() => {
-            void detach(pr);
-          }}
-        >
-          {detaching ? 'Detaching…' : 'Detach'}
-        </button>
-      </div>
+              From {thread}
+            </button>
+            {via &&
+              (via.known ? (
+                <>
+                  <span> · via </span>
+                  <button
+                    type="button"
+                    className="thread-prs-other-thread"
+                    title={via.title}
+                    onClick={() => openThread(via.id)}
+                  >
+                    {via.title}
+                  </button>
+                </>
+              ) : (
+                <span> · via {via.title}</span>
+              ))}
+            {stale && <span> · stale</span>}
+          </>
+        }
+        actions={[
+          { label: 'Open thread', run: openOwner },
+          {
+            label: detaching ? 'Detaching…' : 'Detach',
+            separator: true,
+            unavailable: busy ? 'Another action is running' : undefined,
+            run: () => void detach(pr),
+          },
+        ]}
+        open={open}
+        openOnGitHub={open}
+        fail={fail}
+        threadId={pr.threadId}
+      />
     </aside>
   );
 }

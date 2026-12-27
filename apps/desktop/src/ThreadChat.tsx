@@ -21,6 +21,9 @@ import {
   Actions,
   ChatMarkdown,
   DaemonCapabilities,
+  externalFiles,
+  Files,
+  FileThread,
   OwnerSilent,
   RunningCalls,
   ShowTranscriptItem,
@@ -36,7 +39,6 @@ import {
   type ReferenceRepositories,
 } from './githubRepositories';
 import { attachedPrs } from './threadReferences';
-import { ThreadReference } from './ThreadReference';
 import { RunningWork } from './RunningWork';
 import { ThreadStarters } from './ThreadStarters';
 import { ThreadWaits } from './ThreadWaits';
@@ -60,7 +62,7 @@ import {
 } from './draftSuggestion';
 import { ChatTextDirection, ChatTypography, chatDir } from './chatTypography';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
-import { PeerExchange, PeerMessage } from './PeerMessage';
+import { PeerExchange, PeerMessage, PeerSender } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
 import { QuoteSelection, quoteText, useInsertRequests, useQuoteRequests } from './QuoteSelection';
 import { briefArchived, useBriefState } from './briefState';
@@ -70,6 +72,7 @@ import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
 import {
   createPeerGrouper,
+  externalSenderName,
   groupPeers,
   latestPeerReplyId,
   peerExchange,
@@ -4318,6 +4321,7 @@ export const UserMessage = memo(function UserMessage({
     Boolean(isAnswer && !standalone) ||
     Boolean(answeredBy) ||
     !item.attachments?.length;
+  const isExternalSender = Boolean(item.from && externalSenderName(item.from));
   return (
     <article
       className={`message ${item.from ? 'peer' : 'user'}${answers?.length ? ' answer' : ''}${sendState ? ' pending-submission' : ''}`}
@@ -4331,7 +4335,7 @@ export const UserMessage = memo(function UserMessage({
     >
       {item.from && (
         <div className="message-from">
-          From <ThreadReference id={item.from} />
+          From <PeerSender id={item.from} />
         </div>
       )}
       {showBubble && (
@@ -4407,7 +4411,21 @@ export const UserMessage = memo(function UserMessage({
             </div>
           ) : (
             <div className="user-text markdown" dir={dir} ref={text} data-find-reveal="">
-              <Markdown text={textBody} at={item.at} breaks cwd={cwd} openDocument={openDocument} />
+              {isExternalSender ? (
+                <Files value={externalFiles}>
+                  <FileThread value={undefined}>
+                    <Markdown text={textBody} at={item.at} breaks />
+                  </FileThread>
+                </Files>
+              ) : (
+                <Markdown
+                  text={textBody}
+                  at={item.at}
+                  breaks
+                  cwd={cwd}
+                  openDocument={openDocument}
+                />
+              )}
               {planBuild && <PlanTasks tasks={planBuild.tasks} />}
             </div>
           )}

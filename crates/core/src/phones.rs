@@ -249,6 +249,7 @@ pub(crate) fn configure_locked(core: &Core) {
         crate::config::holds_publish(),
         "phones::configure_locked requires config::PUBLISH"
     );
+    crate::team_sharing::sync_hosted_session(core);
     // Under in-process `cargo test`, unrelated suites (`config_tests`,
     // `session_tests`, `usage_send_tests`, etc.) call `apply_published` on
     // their own `Core`s concurrently with phone tests. Ignore `Core`s that do

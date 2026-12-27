@@ -123,6 +123,33 @@ pub fn requires_widening_approval(prev: Option<&TeamShare>, up: &UpsertShareInpu
     let to_write = up.permission == Write && (o.permission != Write || unp);
     aud || new_a || new_h || to_write
 }
+fn audience_summary(aud: AudienceKind, acl: &[AclRecipient]) -> String {
+    match aud {
+        AudienceKind::Org => "everyone in your organization (Company)".to_owned(),
+        AudienceKind::Emails | AudienceKind::Peers => {
+            let list = acl
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if list.is_empty() {
+                "(none)".to_owned()
+            } else {
+                list
+            }
+        }
+    }
+}
+fn target_title(st: &Store, tk: ShareTargetKind, tid: &str) -> String {
+    if tk == ShareTargetKind::Warp {
+        st.warp(tid).map_or_else(|_| String::new(), |w| w.name)
+    } else {
+        st.find_thread(tid)
+            .ok()
+            .flatten()
+            .map_or_else(String::new, |t| t.title)
+    }
+}
 fn share_prompt_summary(tk: ShareTargetKind, title: &str, up: &UpsertShareInput) -> String {
     let kind = if tk == ShareTargetKind::Warp {
         "warp"
@@ -134,22 +161,7 @@ fn share_prompt_summary(tk: ShareTargetKind, title: &str, up: &UpsertShareInput)
     } else {
         "read-only"
     };
-    let who = match up.audience_kind {
-        AudienceKind::Org => "everyone in your organization (Company)".to_owned(),
-        AudienceKind::Emails | AudienceKind::Peers => {
-            let list = up
-                .acl
-                .iter()
-                .map(|e| e.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if list.is_empty() {
-                "(none)".to_owned()
-            } else {
-                list
-            }
-        }
-    };
+    let who = audience_summary(up.audience_kind, &up.acl);
     format!(
         "{}: Share {kind} \"{title}\" ({}) with {who} ({perm})?",
         crate::tools::TEAM_SHARE,
@@ -158,17 +170,86 @@ fn share_prompt_summary(tk: ShareTargetKind, title: &str, up: &UpsertShareInput)
 }
 async fn ask_human(c: &Core, thread: &str, tool: &str, body: Value) -> Result<()> {
     let id = format!("{HUMAN_ONLY_APPROVAL_PREFIX}{}", Uuid::new_v4());
+    let header = tool.replace(['\r', '\n'], " ");
     let p = serde_json::to_string_pretty(&body).unwrap_or_default();
     let (ag, r) = (&c.state.agent, Some(ApprovalRule::Share));
-    let ok = ag.approval(c, thread, &id, format!("{tool}\n{p}"), r).await;
+    let ok = ag
+        .approval(c, thread, &id, format!("{header}\n{p}"), r)
+        .await;
     ensure!(ok, "Team sharing widening declined");
     Ok(())
 }
 fn is_shared(c: &Core) -> bool {
     c.state.config.lock().shared_daemon.enabled || c.state.peers.is_shared()
 }
-pub(crate) fn tool_available(c: &Core) -> bool {
+pub(crate) fn sharing_runtime_available(c: &Core) -> bool {
     sharing_on(c) && !is_shared(c)
+}
+fn hosted_available(c: &Core) -> bool {
+    c.state.config.lock().team_sharing.hosted_directory_enabled
+        && super::directories().iter().any(|d| d.is_available(c))
+}
+fn has_local_shares(c: &Core) -> bool {
+    TeamSharingDb::open_if_exists_read_only(&c.state.root)
+        .ok()
+        .flatten()
+        .and_then(|d| d.has_any_shares().ok())
+        .unwrap_or(false)
+}
+pub(crate) fn tool_available(c: &Core) -> bool {
+    if !sharing_runtime_available(c) {
+        return false;
+    }
+    hosted_available(c)
+        || TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host).unwrap_or(false)
+        || has_local_shares(c)
+}
+pub(crate) fn check_audience_reachable(
+    c: &Core,
+    audience_kind: AudienceKind,
+    acl: &[AclRecipient],
+) -> Result<()> {
+    match audience_kind {
+        AudienceKind::Org | AudienceKind::Emails => {
+            if !c.state.config.lock().team_sharing.hosted_directory_enabled {
+                bail!(
+                    "Hosted team sharing is not enabled; enable hosted team sharing to share with your organization or by email"
+                );
+            }
+            if !super::directories().iter().any(|d| d.is_available(c)) {
+                bail!(
+                    "Hosted team sharing is unavailable; sign in to a hosted team directory to share with your organization or by email"
+                );
+            }
+        }
+        AudienceKind::Peers => {
+            if acl.is_empty() {
+                bail!(
+                    "No paired teammates remain on this share; add a paired teammate before sharing or resuming messages"
+                );
+            }
+            let peers = TeamPeersConfig::load_for_host(&c.state.root, &c.state.host)?;
+            for r in acl {
+                if peers.find(&r.id).is_none() {
+                    bail!(
+                        "Teammate peer \"{}\" is not paired; pair with this teammate before sharing",
+                        r.id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn validate_share_reachability(
+    c: &Core,
+    prev: Option<&TeamShare>,
+    up: &UpsertShareInput,
+) -> Result<()> {
+    if requires_widening_approval(prev, up) {
+        check_audience_reachable(c, up.audience_kind, &up.acl)?;
+    }
+    Ok(())
 }
 fn req_share(c: &Core, raw: Option<&str>) -> Result<TeamShare> {
     let id = non_empty(raw.context("id")?, "id")?;
@@ -182,6 +263,15 @@ fn check_access(st: &Store, who: &str, s: &TeamShare) -> Result<()> {
     ensure!(ok, "Restricted sessions cannot manage this share");
     if th && st.find_thread(&s.target_id)?.is_some() {
         crate::modules::allow_thread_read(st, who, &s.target_id)?;
+    }
+    Ok(())
+}
+
+fn check_hosted_mutation_preflight(c: &Core) -> Result<()> {
+    let o = hosted_owner_check(c);
+    let r = o.as_ref().map(|s| s.as_deref());
+    if ro(c, |d| d.check_hosted_mutation_for(r))?.is_none() && matches!(o, Some(None)) {
+        bail!("Hosted team sharing stopped: sign in to manage hosted team shares.");
     }
     Ok(())
 }
@@ -214,6 +304,7 @@ async fn upsert_tool(c: &Core, thread: &str, a: TeamShareArgs) -> Result<Value> 
     if aud == Org {
         acl.clear();
     }
+    let acl = super::db::normalize_acl(aud, acl)?;
     let hs = p.map_or(vec![], |s| s.host_ids.clone());
     let mut host_ids = a.host_ids.unwrap_or(hs);
     if host_ids.is_empty() {
@@ -230,12 +321,9 @@ async fn upsert_tool(c: &Core, thread: &str, a: TeamShareArgs) -> Result<Value> 
         host_ids,
         acl,
     };
-    if aud != AudienceKind::Peers
-        && let Some(reason) = TeamSharingDb::open_if_exists_read_only(&c.state.root)?
-            .and_then(|d| d.pending_host_clear_error().transpose())
-            .transpose()?
-    {
-        bail!("{reason}");
+    validate_share_reachability(c, p, &up)?;
+    if aud != AudienceKind::Peers || pa.is_some_and(|prev| prev != AudienceKind::Peers) {
+        check_hosted_mutation_preflight(c)?;
     }
     if requires_widening_approval(p, &up) {
         let op = if upd { "update" } else { "share" };
@@ -244,7 +332,7 @@ async fn upsert_tool(c: &Core, thread: &str, a: TeamShareArgs) -> Result<Value> 
         ask_human(c, thread, &summary, b).await?;
     }
     let exp = p.map(|s| (s.id.clone(), s.version));
-    let out = upsert_live(c, Some(thread), up, Some(exp.as_ref())).await?;
+    let out = upsert_live_checked(c, Some(thread), up, Some(exp.as_ref())).await?;
     Ok(share_out(out))
 }
 
@@ -261,22 +349,49 @@ pub(crate) async fn execute_tool(c: &Core, thread: &str, input: Value) -> Result
         List => list_tool(c, thread, a).await,
         Members => members_tool(c, thread, a).await,
         Revoke => {
-            let id = non_empty(a.id.as_deref().context("id")?, "id")?;
-            if let Some(s) = ro(c, |d| d.get_share(id))?.flatten() {
-                check_access(&r.lock(), thread, &s)?;
-            }
-            let (revoked, ver) = revoke_live(c, id).await?;
+            let ex = req_share(c, a.id.as_deref())?;
+            check_access(&r.lock(), thread, &ex)?;
+            let (revoked, ver) = revoke_live(c, &ex.id).await?;
             Ok(json!({"revoked": revoked, "shareSetVersion": ver}))
         }
         PauseWrites => {
             let (paused, ex) = (a.paused.context("paused")?, req_share(c, a.id.as_deref())?);
-            check_access(&r.lock(), thread, &ex)?;
+            let title = {
+                let st = r.lock();
+                check_access(&st, thread, &ex)?;
+                target_title(&st, ex.target_kind, &ex.target_id)
+            };
+            if ex.audience_kind != AudienceKind::Peers {
+                check_hosted_mutation_preflight(c)?;
+            }
             if !paused && ex.permission == SharePermission::Write && ex.writes_paused {
-                let b = json!({"op": "pause_writes", "id": ex.id, "targetId": ex.target_id, "writesPaused": false});
-                ask_human(c, thread, crate::tools::TEAM_SHARE, b).await?;
+                check_audience_reachable(c, ex.audience_kind, &ex.acl)?;
+                let kind = if ex.target_kind == ShareTargetKind::Warp {
+                    "warp"
+                } else {
+                    "thread"
+                };
+                let who = audience_summary(ex.audience_kind, &ex.acl);
+                let summary = format!(
+                    "{}: Resume teammate messages on {kind} \"{title}\" ({}) for {who}?",
+                    crate::tools::TEAM_SHARE,
+                    ex.target_id
+                );
+                let b = json!({
+                    "op": "pause_writes",
+                    "id": ex.id,
+                    "targetKind": ex.target_kind,
+                    "targetId": ex.target_id,
+                    "targetTitle": title,
+                    "audienceKind": ex.audience_kind,
+                    "permission": ex.permission,
+                    "writesPaused": false,
+                    "acl": ex.acl,
+                });
+                ask_human(c, thread, &summary, b).await?;
             }
             let exp = (!paused).then_some(ex.version);
-            let out = pause_live(c, &ex.id, paused, exp).await?;
+            let out = pause_live_checked(c, &ex.id, paused, exp).await?;
             Ok(share_out(out))
         }
     }
@@ -390,11 +505,16 @@ async fn list_tool_with_budget(
         let total_dirs = dirs.len();
         let mut hosted: Vec<(&'static str, DirectoryShare)> = Vec::new();
         for (dir_idx, dir) in dirs.into_iter().enumerate() {
+            let Some(session) = super::sync_hosted_session(c) else {
+                break;
+            };
             let remaining_dirs = (total_dirs - dir_idx).max(1) as u32;
             let now_dir = tokio::time::Instant::now();
             let rem_list = list_deadline.saturating_duration_since(now_dir);
             let dir_deadline = now_dir + rem_list / remaining_dirs;
-            let list = match tokio::time::timeout_at(dir_deadline, dir.list_shares(c)).await {
+            let list = match tokio::time::timeout_at(dir_deadline, session.run(dir.list_shares(c)))
+                .await
+            {
                 Ok(Ok(l)) => l,
                 Ok(Err(e)) => {
                     unreach.push(json!({"directoryId": dir.id(), "label": dir.label(), "error": e.to_string()}));
@@ -407,18 +527,20 @@ async fn list_tool_with_budget(
                 }
             };
             let ns = format!("dir:{}", dir.id());
-            let hosted_now =
-                sharing_on(c) && c.state.config.lock().team_sharing.hosted_directory_enabled;
-            if hosted_now {
+            if session.is_live() {
                 let owner_check = dir.owner_subject(c);
-                let _ = super::iroh_transport::sync_hosted_directory_routes_for_owner(
+                let _ = super::iroh_transport::sync_hosted_directory_routes_for_session(
                     &c.state.root,
                     &c.state.host,
+                    &session,
                     ns,
                     owner_check,
                     &list,
                 )
                 .await;
+            }
+            if !session.is_live() {
+                continue;
             }
             for s in list {
                 let sc_ok = sc == All
@@ -681,12 +803,26 @@ pub(crate) fn authorize_warp_write(
     Ok(())
 }
 async fn ask_warp(c: &Core, on: &str, s: &TeamShare, wid: &str, mut b: Value) -> Result<()> {
-    let wn = {
-        let r = c.state.reader.lock();
-        r.warp(wid).map_or(String::new(), |w| w.name)
-    };
-    (b["shareId"], b["shareVersion"], b["warpId"], b["warpName"]) =
-        (json!(s.id), json!(s.version), json!(wid), json!(wn));
+    let wn = target_title(&c.state.reader.lock(), ShareTargetKind::Warp, wid);
+    (
+        b["shareId"],
+        b["shareVersion"],
+        b["warpId"],
+        b["warpName"],
+        b["audienceKind"],
+        b["permission"],
+        b["writesPaused"],
+        b["acl"],
+    ) = (
+        json!(s.id),
+        json!(s.version),
+        json!(wid),
+        json!(wn),
+        json!(s.audience_kind),
+        json!(s.permission),
+        json!(s.writes_paused),
+        json!(s.acl),
+    );
     ask_human(c, on, "warp", b).await
 }
 pub(crate) async fn gate_warp_assign(c: &Core, who: &str, id: &str, w: &str) -> AuthRes {

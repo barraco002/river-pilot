@@ -1,7 +1,7 @@
 name: One shard of the desktop scenarios
 description: >-
   Runs one shard of the portable desktop scenarios (apps/desktop/tests/*.e2e.mjs,
-  `pnpm run test:desktop`) on a Linux runner against the desktop test app the
+  `pnpm run test:desktop`), or of the scenarios specs names, on a Linux runner against the desktop test app the
   desktop-scenarios/app action uploaded in the same run. Writes each
   scenario's verdict, failures first, to the job's summary and to
   apps/desktop/test-results/summary.md, and keeps a failed shard's results as
@@ -19,6 +19,12 @@ inputs:
   shards:
     description: How many shards the scenarios are split into.
     required: true
+  specs:
+    description: >-
+      The scenarios to run instead of the portable set, as the test runner's
+      --spec takes them: comma-separated files or globs under apps/desktop,
+      such as tests/attach.e2e.mjs. Empty runs the portable set.
+    default: ''
 runs:
   using: composite
   steps:
@@ -55,10 +61,11 @@ runs:
         # Test stores live on tmpfs: fsync on a runner's disk stalls for
         # seconds at a time, and each SQLite commit waits for one.
         TMPDIR: /dev/shm
+        SPECS: ${{ inputs.specs }}
       # The runner's output goes with the shard's results, as the summary's source.
       run: |
         mkdir -p test-results
-        pnpm run test:desktop -- --no-build 2>&1 | tee test-results/scenarios.log
+        pnpm run test:desktop -- --no-build ${SPECS:+--spec "$SPECS"} 2>&1 | tee test-results/scenarios.log
 
     # Each scenario's verdict in the run's summary, failures first, those
     # that failed before they ran included: a red run reads there which

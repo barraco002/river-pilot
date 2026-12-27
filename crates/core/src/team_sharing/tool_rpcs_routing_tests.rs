@@ -13,8 +13,8 @@ use super::{
     ExternalCallerIdentity, ExternalContextKind, ExternalReadThreadResponse, ExternalTeamTransport,
     ExternalThreadRecords, ExternalTurnInput, HUMAN_ONLY_APPROVAL_PREFIX, LOCAL_ONLY_FLAG,
     RemoteRoute, SharePermission, ShareTargetKind, TeamDirectory, TeamSharingDb, UpsertShareInput,
-    enqueue_external_turn, frame_read_brief, frame_read_thread, frame_share_listing,
-    is_human_only_approval_id, resolve_external_route, rpcs, set_external_transport,
+    frame_read_brief, frame_read_thread, frame_share_listing, is_human_only_approval_id,
+    resolve_external_route, rpcs, set_external_transport,
 };
 use crate::{
     action::{Action, Actor, dispatch as run_action, on_behalf_permits},
@@ -73,7 +73,9 @@ fn sample_workspace(dir: &std::path::Path) -> Workspace {
 
 fn create_thread(store: &mut Store, dir: &std::path::Path, title: &str) -> Result<String> {
     let id = Uuid::new_v4().to_string();
-    store.create(&id, title, sample_workspace(dir))?;
+    let ws_dir = dir.join("worktrees").join(&id);
+    std::fs::create_dir_all(&ws_dir)?;
+    store.create(&id, title, sample_workspace(&ws_dir))?;
     Ok(id)
 }
 
@@ -293,10 +295,34 @@ impl ExtensionModule for StubDirectoryModule {
     }
 }
 
+fn enable_hosted_stub(core: &Core, id: &'static str) -> Result<()> {
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    crate::modules::register(Arc::new(StubDirectoryModule {
+        id,
+        dirs: vec![Arc::new(StubDirectory {
+            id,
+            label: "Test Hosted Directory",
+            host_filter: core.state.host.clone(),
+            result: Mutex::new(Some(Ok(Vec::new()))),
+        })],
+    }))?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn team_share_tool_registration_actions_widening_and_delegate_cap() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let core = crate::projector_tests::core(dir.path())?;
+    enable_hosted_stub(&core, "test-team-share-reg-dir")?;
+    let peer_99 = river_pilot_net::SecretKey::generate().public();
+    let mut peers = super::TeamPeersConfig::default();
+    peers.upsert(peer_99, "Peer 99", Vec::new(), Vec::new(), 1)?;
+    peers.save(dir.path(), &core.state.host)?;
+    let peer_99_id = peer_99.to_string();
     let tid = create_thread(&mut core.state.store.lock(), dir.path(), "Normal Thread")?;
     let delegate_tid = create_thread(
         &mut core.state.store.lock(),
@@ -559,13 +585,13 @@ async fn team_share_tool_registration_actions_widening_and_delegate_cap() -> Res
             "target_id": peer_warp,
             "audience_kind": "peers",
             "permission": "read",
-            "acl": [{"kind": "peer", "id": "peer-key-99"}]
+            "acl": [{"kind": "peer", "id": peer_99_id}]
         }),
         false,
     )
     .await;
     assert!(
-        peer_prompt.contains("Peer Read Warp") && peer_prompt.contains("peer-key-99"),
+        peer_prompt.contains("Peer Read Warp") && peer_prompt.contains(&peer_99_id),
         "peers warp prompt must name warp and peer recipient: {peer_prompt}"
     );
     assert!(peer_denied.is_err());
@@ -728,21 +754,6 @@ async fn team_share_list_filters_frames_and_reports_unreachable_peers() -> Resul
     let core = crate::projector_tests::core(dir.path())?;
     let tid = create_thread(&mut core.state.store.lock(), dir.path(), "My Local Thread")?;
 
-    let (_, _) = run_team_share_with_human_decision(
-        &core,
-        &tid,
-        json!({
-            "op": "share",
-            "target_kind": "thread",
-            "target_id": tid,
-            "audience_kind": "emails",
-            "permission": "read",
-            "acl": [{"kind": "email", "id": "alice@example.com"}]
-        }),
-        true,
-    )
-    .await;
-
     let dir_ok = Arc::new(StubDirectory {
         id: "test-dir-ok",
         label: "Reachable Peer Directory",
@@ -786,6 +797,26 @@ async fn team_share_list_filters_frames_and_reports_unreachable_peers() -> Resul
             }),
         ],
     }))?;
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+
+    let (_, _) = run_team_share_with_human_decision(
+        &core,
+        &tid,
+        json!({
+            "op": "share",
+            "target_kind": "thread",
+            "target_id": tid,
+            "audience_kind": "emails",
+            "permission": "read",
+            "acl": [{"kind": "email", "id": "alice@example.com"}]
+        }),
+        true,
+    )
+    .await;
 
     // Full list reports both local + remote framed listings (with zero raw remote fields) AND unreachableDirectories!
     let list = run_team_share(&core, &tid, json!({"op": "list"})).await?;
@@ -1766,6 +1797,7 @@ async fn p1_external_warp_send_enforces_sender_restrictions_and_allow_warp_send(
 async fn p2_toctou_version_mismatch_and_peer_approval_refusal() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let core = crate::projector_tests::core(dir.path())?;
+    enable_hosted_stub(&core, "test-p2-toctou-dir")?;
     let tid = create_thread(&mut core.state.store.lock(), dir.path(), "TOCTOU Thread")?;
 
     let (_, created) = run_team_share_with_human_decision(
@@ -3191,7 +3223,8 @@ async fn p1_workflow_wiring_and_p3_hardening() -> Result<()> {
         "execute_in_turn without active_turn must fail"
     );
 
-    // 2. P3 #6: RiverPilotHost::specs omits team_share when sharing is off or on a shared daemon.
+    // 2. P3 #6: RiverPilotHost::specs omits team_share until hosted sharing, a paired peer,
+    //    or an existing local share makes it actionable, and omits it when sharing is off or on a shared daemon.
     let caller_row = core.state.store.lock().thread(&caller)?;
     let has_team_share = |c: &Core| {
         crate::agent::test_river_pilot_host(c, &caller_row)
@@ -3199,6 +3232,8 @@ async fn p1_workflow_wiring_and_p3_hardening() -> Result<()> {
             .iter()
             .any(|s| s.name == crate::tools::TEAM_SHARE)
     };
+    assert!(!has_team_share(&core));
+    enable_hosted_stub(&core, "test-p1-workflow-dir")?;
     assert!(has_team_share(&core));
     core.state.config.lock().team_sharing.iroh_enabled = Some(false);
     assert!(!has_team_share(&core));
@@ -3804,15 +3839,15 @@ async fn team_sharing_management_capability_handshake_personal_vs_shared() -> Re
         (
             4,
             Request::Backend {
-                method: "team.thread.set_local_only".into(),
-                params: json!({"threadId": tid, "localOnly": true}),
+                method: "team.share.revoke".into(),
+                params: json!({"id": "hs-share-1"}),
             },
         ),
         (
             5,
             Request::Backend {
-                method: "team.share.revoke".into(),
-                params: json!({"id": "hs-share-1"}),
+                method: "team.thread.set_local_only".into(),
+                params: json!({"threadId": tid, "localOnly": true}),
             },
         ),
     ];
@@ -4324,6 +4359,17 @@ async fn warp_spawn_and_delegate_revalidate_exposure_before_commit() -> Result<(
 
 #[tokio::test]
 async fn cross_host_forwarded_warp_assign_and_spawn_widening_approval() -> Result<()> {
+    // Isolate process-wide `SHARED_WORKSPACES` registration: the forwarded
+    // spawn queues workspace setup on `core_b`, whose shared warp's threads
+    // `load_sandboxed_git_check` registers once that setup is polled.
+    if !super::tests::run_isolated_shared_ws_test(
+        "team_sharing::tool_rpcs_routing_tests::cross_host_forwarded_warp_assign_and_spawn_widening_approval",
+        "RIVER_PILOT_TEST_CROSS_HOST_SPAWN_WIDENING_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
     struct LinkWire {
         to: Core,
         from_host: String,
@@ -4944,6 +4990,7 @@ async fn action_move_thread_and_assign_warp_atomic_with_share_upsert() -> Result
 async fn team_share_approval_preserves_exact_warp_id_against_dissolve_and_rename() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let core = crate::projector_tests::core(dir.path())?;
+    enable_hosted_stub(&core, "test-warp-id-dir")?;
     let caller = create_thread(&mut core.state.store.lock(), dir.path(), "Warp Sharer")?;
     mark_active_turn(&core, &caller)?;
 
@@ -5344,11 +5391,14 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
 -> Result<()> {
     let dir = tempfile::tempdir()?;
     let core = crate::projector_tests::core(dir.path())?;
-    let tid = create_thread(
-        &mut core.state.store.lock(),
-        dir.path(),
-        "Pause Race Thread",
-    )?;
+    let tid = {
+        let mut st = core.state.store.lock();
+        let tid = create_thread(&mut st, dir.path(), "Pause Race Thread")?;
+        let mut th = st.thread(&tid)?;
+        th.queue_paused = true;
+        st.save_thread(&th)?;
+        tid
+    };
     let caller = ExternalCallerIdentity {
         peer_id: "peer-alice".into(),
         email: Some("alice@example.com".into()),
@@ -5378,8 +5428,10 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
     // across commit + synchronous cancellation, so a concurrent `pause_writes(false)` cannot
     // commit early and a subsequent external request admitted after resume is never canceled by
     // the earlier pause's stale `writesPaused=true` snapshot.
-    let pre_id = enqueue_external_turn(
+    let hosted_session = super::HostedSession::new_for_test(core.state.root.clone());
+    let pre_id = super::enqueue_hosted_external_turn(
         &core,
+        &hosted_session,
         ExternalTurnInput {
             caller: &caller,
             share_id: &sid,
@@ -5464,8 +5516,9 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
     // Wait for resume to commit, immediately admit a new external request, then wait for pause_task
     // to finish any post-lock async cleanup.
     resume_task.await??;
-    let post_id = enqueue_external_turn(
+    let post_id = super::enqueue_hosted_external_turn(
         &core,
+        &hosted_session,
         ExternalTurnInput {
             caller: &caller,
             share_id: &sid,
@@ -5513,8 +5566,9 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
     for i in 0..24 {
         let pre_req = format!("race-pre-{i}");
         let post_req = format!("race-post-{i}");
-        let pre_id = enqueue_external_turn(
+        let pre_id = super::enqueue_hosted_external_turn(
             &core,
+            &hosted_session,
             ExternalTurnInput {
                 caller: &caller,
                 share_id: &sid,
@@ -5542,8 +5596,9 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
             })
         };
         let resume_and_admit = {
-            let (c, s, t, cal, req) = (
+            let (c, hs, s, t, cal, req) = (
                 core.clone(),
+                hosted_session.clone(),
                 sid.clone(),
                 tid.clone(),
                 caller.clone(),
@@ -5573,8 +5628,9 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
                     },
                 )
                 .await?;
-                let post_id = enqueue_external_turn(
+                let post_id = super::enqueue_hosted_external_turn(
                     &c,
+                    &hs,
                     ExternalTurnInput {
                         caller: &cal,
                         share_id: &s,
@@ -8225,6 +8281,18 @@ async fn unshared_only_concurrent_serialization_with_team_share_upsert() -> Resu
 
 #[tokio::test]
 async fn all_warp_membership_callers_enforce_choke_point_against_shared_warp() -> Result<()> {
+    // Isolate process-wide `SHARED_WORKSPACES` registration: creating a thread
+    // in the shared warp queues workspace setup, whose
+    // `load_sandboxed_git_check` registers the shared warp's threads once
+    // that setup is polled.
+    if !super::tests::run_isolated_shared_ws_test(
+        "team_sharing::tool_rpcs_routing_tests::all_warp_membership_callers_enforce_choke_point_against_shared_warp",
+        "RIVER_PILOT_TEST_WARP_MEMBERSHIP_CHOKE_POINT_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let core = crate::projector_tests::core(dir.path())?;
     let chief = create_thread(&mut core.state.store.lock(), dir.path(), "Chief")?;
@@ -9720,5 +9788,730 @@ async fn manifest_for_host_releases_share_mutation_lock_before_fill_fork() -> Re
     let _ = release_tx.send(());
     let manifest = fork_task.await??;
     assert!(manifest["details"]["thread"]["id"].as_str().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_writes_unpause_and_warp_widening_approvals_include_audience_permission_and_titles()
+-> Result<()> {
+    // Isolate process-wide `SHARED_WORKSPACES` registration: a thread the
+    // warp tool creates under the shared thread runs workspace setup, whose
+    // `load_sandboxed_git_check` registers the shared thread's directory.
+    if !super::tests::run_isolated_shared_ws_test(
+        "team_sharing::tool_rpcs_routing_tests::pause_writes_unpause_and_warp_widening_approvals_include_audience_permission_and_titles",
+        "RIVER_PILOT_TEST_PAUSE_WRITES_APPROVALS_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(dir.path())?;
+    enable_hosted_stub(&core, "test-pause-writes-enriched-dir")?;
+    let tid = create_thread(
+        &mut core.state.store.lock(),
+        dir.path(),
+        "secret_runbook\nline_two",
+    )?;
+    let warp_id = {
+        let mut st = core.state.store.lock();
+        st.create_warp("ops_shared_warp")?.id
+    };
+    let caller = create_thread(&mut core.state.store.lock(), dir.path(), "caller_thread")?;
+    let normal = create_thread(
+        &mut core.state.store.lock(),
+        dir.path(),
+        "incident_triage_thread",
+    )?;
+
+    // 1. PauseWrites unpause approval includes targetKind, targetTitle, audienceKind, permission, and acl,
+    //    and collapses newlines in the single-line header while preserving verbatim targetTitle in JSON.
+    let (thread_share, _) = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some("share-thread-resume".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: true,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Email,
+                id: "alice_dev@example.com".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+
+    let (resume_prompt, resume_res) = run_team_share_with_human_decision(
+        &core,
+        &tid,
+        json!({"op": "pause_writes", "id": thread_share.id, "paused": false}),
+        true,
+    )
+    .await;
+    resume_res?;
+    let (resume_header, resume_json_str) = resume_prompt
+        .split_once('\n')
+        .expect("pause_writes approval text must have header and JSON body");
+    assert!(
+        resume_header.contains("secret_runbook line_two")
+            && resume_header.contains("alice_dev@example.com"),
+        "pause_writes approval header must collapse newlines and name target title and recipients: {resume_header}"
+    );
+    let resume_body: Value = serde_json::from_str(resume_json_str)?;
+    assert_eq!(resume_body["op"], "pause_writes");
+    assert_eq!(resume_body["targetKind"], "thread");
+    assert_eq!(resume_body["targetTitle"], "secret_runbook\nline_two");
+    assert_eq!(resume_body["audienceKind"], "emails");
+    assert_eq!(resume_body["permission"], "write");
+    assert_eq!(resume_body["writesPaused"], false);
+    assert_eq!(
+        resume_body["acl"],
+        json!([{"kind": "email", "id": "alice_dev@example.com"}])
+    );
+
+    // 2. Warp widening approvals (`assign` and `spawn`) include audienceKind, permission, writesPaused, acl, and warpName.
+    rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some("share-warp-widen".into()),
+            target_kind: ShareTargetKind::Warp,
+            target_id: warp_id.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Email,
+                id: "bob_ops@example.com".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+
+    let c1 = core.clone();
+    let caller1 = caller.clone();
+    let normal1 = normal.clone();
+    let wid1 = warp_id.clone();
+    let assign_task = tokio::spawn(async move {
+        crate::warps::execute(
+            &c1,
+            &caller1,
+            json!({"op": "assign", "thread": normal1, "warp": wid1}),
+        )
+        .await
+    });
+    let assign_req = wait_for_pending_approval(&core, &caller).await;
+    let assign_text = core
+        .state
+        .store
+        .lock()
+        .pending_approval(&caller)?
+        .expect("assign approval item")
+        .text;
+    let (_, assign_json_str) = assign_text
+        .split_once('\n')
+        .expect("warp assign approval must have header and JSON body");
+    let assign_body: Value = serde_json::from_str(assign_json_str)?;
+    assert_eq!(assign_body["op"], "assign");
+    assert_eq!(assign_body["warpName"], "ops_shared_warp");
+    assert_eq!(assign_body["audienceKind"], "emails");
+    assert_eq!(assign_body["permission"], "write");
+    assert_eq!(assign_body["writesPaused"], false);
+    assert_eq!(
+        assign_body["acl"],
+        json!([{"kind": "email", "id": "bob_ops@example.com"}])
+    );
+    assert_eq!(
+        assign_body["newlySharedThreads"],
+        json!([{"id": normal, "title": "incident_triage_thread"}])
+    );
+    run_action(
+        &core,
+        Actor::User,
+        Action::Approve {
+            id: caller.clone(),
+            request: assign_req,
+            allow: true,
+            for_thread: false,
+            answers: Default::default(),
+        },
+    )
+    .await?;
+    assign_task.await??;
+
+    let c2 = core.clone();
+    let parent2 = normal.clone();
+    let spawn_task = tokio::spawn(async move {
+        crate::warps::execute(
+            &c2,
+            &parent2,
+            json!({"op": "spawn", "title": "new_child_worker", "prompt": "do work"}),
+        )
+        .await
+    });
+    let spawn_req = wait_for_pending_approval(&core, &normal).await;
+    let spawn_text = core
+        .state
+        .store
+        .lock()
+        .pending_approval(&normal)?
+        .expect("spawn approval item")
+        .text;
+    let (_, spawn_json_str) = spawn_text
+        .split_once('\n')
+        .expect("warp spawn approval must have header and JSON body");
+    let spawn_body: Value = serde_json::from_str(spawn_json_str)?;
+    assert_eq!(spawn_body["op"], "spawn");
+    assert_eq!(spawn_body["warpName"], "ops_shared_warp");
+    assert_eq!(spawn_body["title"], "new_child_worker");
+    assert_eq!(spawn_body["audienceKind"], "emails");
+    assert_eq!(spawn_body["permission"], "write");
+    assert_eq!(spawn_body["writesPaused"], false);
+    assert_eq!(
+        spawn_body["acl"],
+        json!([{"kind": "email", "id": "bob_ops@example.com"}])
+    );
+    run_action(
+        &core,
+        Actor::User,
+        Action::Approve {
+            id: normal.clone(),
+            request: spawn_req,
+            allow: true,
+            for_thread: false,
+            answers: Default::default(),
+        },
+    )
+    .await?;
+    spawn_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn team_share_tool_availability_requires_paired_peer_hosted_directory_or_existing_share()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(dir.path())?;
+    let caller = create_thread(&mut core.state.store.lock(), dir.path(), "Caller")?;
+    let caller_row = core.state.store.lock().thread(&caller)?;
+    let has_team_share = |c: &Core| {
+        crate::agent::test_river_pilot_host(c, &caller_row)
+            .specs()
+            .iter()
+            .any(|s| s.name == crate::tools::TEAM_SHARE)
+    };
+
+    // 1. Fresh daemon: 0 peers, hosted off, 0 shares -> team_share absent AND sqlite NOT created.
+    assert!(!has_team_share(&core));
+    assert!(
+        !dir.path().join("team-sharing.sqlite").exists(),
+        "checking tool_available must never create team-sharing.sqlite on a fresh daemon"
+    );
+
+    // 2. Hosted enabled WITHOUT an available directory -> still absent.
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    assert!(!has_team_share(&core));
+
+    // 3. Hosted enabled WITH an available directory -> present.
+    crate::modules::register(Arc::new(StubDirectoryModule {
+        id: "test-tool-avail-dir",
+        dirs: vec![Arc::new(StubDirectory {
+            id: "test-tool-avail-dir-1",
+            label: "Test Avail Directory",
+            host_filter: core.state.host.clone(),
+            result: Mutex::new(Some(Ok(Vec::new()))),
+        })],
+    }))?;
+    assert!(has_team_share(&core));
+
+    // Turning hosted back off -> absent again.
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = false;
+    assert!(!has_team_share(&core));
+
+    // 4. Pairing a peer -> present.
+    let peer_ep = river_pilot_net::SecretKey::generate().public();
+    let mut peers = super::TeamPeersConfig::default();
+    peers.upsert(peer_ep, "Alice", Vec::new(), Vec::new(), 1)?;
+    peers.save(dir.path(), &core.state.host)?;
+    assert!(has_team_share(&core));
+
+    // 5. Existing local share keeps team_share available even after all peers are unpaired.
+    let (share, _) = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some("avail-local-share".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: caller.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Peer,
+                id: peer_ep.to_string(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    super::peers_config::remove_peers_file(dir.path())?;
+    assert!(
+        has_team_share(&core),
+        "existing share must keep team_share available so it can be listed and revoked"
+    );
+
+    // Sharing off or shared daemon still hides team_share even when a share exists.
+    core.state.config.lock().team_sharing.iroh_enabled = Some(false);
+    assert!(!has_team_share(&core));
+    core.state.config.lock().team_sharing.iroh_enabled = None;
+    core.state.config.lock().shared_daemon.enabled = true;
+    assert!(!has_team_share(&core));
+    core.state.config.lock().shared_daemon.enabled = false;
+    assert!(has_team_share(&core));
+
+    // 6. Revoking the last local share hides team_share again.
+    rpcs::revoke_live(&core, &share.id).await?;
+    assert!(!has_team_share(&core));
+    Ok(())
+}
+
+#[tokio::test]
+async fn team_share_refuses_unreachable_org_emails_and_unpaired_peers_before_approval() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(dir.path())?;
+    let tid = create_thread(
+        &mut core.state.store.lock(),
+        dir.path(),
+        "Unreachable Check",
+    )?;
+
+    // 1. org and emails fail visibly when hosted_directory_enabled is false (no prompt, no sqlite).
+    let org_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": tid,
+                "audience_kind": "org",
+                "permission": "read"
+            }),
+        ),
+    )
+    .await
+    .expect("org share must fail immediately without prompting")
+    .expect_err("org share must fail when hosted sharing is off");
+    assert!(
+        org_err.to_string().contains("Hosted team sharing"),
+        "expected plain hosted-sharing error, got: {org_err:#}"
+    );
+    assert!(core.state.store.lock().pending_approval(&tid)?.is_none());
+
+    let email_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": tid,
+                "audience_kind": "emails",
+                "permission": "read",
+                "acl": [{"kind": "email", "id": "alice@example.com"}]
+            }),
+        ),
+    )
+    .await
+    .expect("emails share must fail immediately without prompting")
+    .expect_err("emails share must fail when hosted sharing is off");
+    assert!(
+        email_err.to_string().contains("Hosted team sharing"),
+        "expected plain hosted-sharing error, got: {email_err:#}"
+    );
+    assert!(core.state.store.lock().pending_approval(&tid)?.is_none());
+
+    // 2. Hosted enabled without any registered/available directory also fails visibly.
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let no_dir_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": tid,
+                "audience_kind": "emails",
+                "permission": "read",
+                "acl": [{"kind": "email", "id": "alice@example.com"}]
+            }),
+        ),
+    )
+    .await
+    .expect("emails share without directory must fail immediately without prompting")
+    .expect_err("emails share must fail when no hosted directory is available");
+    assert!(
+        no_dir_err.to_string().contains("Hosted team sharing"),
+        "expected plain hosted-sharing error, got: {no_dir_err:#}"
+    );
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = false;
+
+    // 3. Unpaired peer fails visibly naming the peer, without prompting or creating sqlite.
+    let unpaired = river_pilot_net::SecretKey::generate().public().to_string();
+    let unpaired_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": tid,
+                "audience_kind": "peers",
+                "permission": "read",
+                "acl": [{"kind": "peer", "id": unpaired}]
+            }),
+        ),
+    )
+    .await
+    .expect("unpaired peer share must fail immediately without prompting")
+    .expect_err("unpaired peer share must fail");
+    let unpaired_msg = unpaired_err.to_string();
+    assert!(
+        unpaired_msg.contains(&unpaired) && unpaired_msg.contains("not paired"),
+        "expected error naming unpaired peer, got: {unpaired_msg}"
+    );
+    assert!(core.state.store.lock().pending_approval(&tid)?.is_none());
+    assert!(!dir.path().join("team-sharing.sqlite").exists());
+
+    // 4. Pair peer_a and peer_b: sharing with peer_a + unpaired refuses before prompt;
+    //    sharing with paired [peer_a, peer_b] succeeds; adding unpaired via update refuses;
+    //    unpairing peer_b still allows narrowing, pausing, and revoking the existing share!
+    let peer_a = river_pilot_net::SecretKey::generate().public();
+    let peer_b = river_pilot_net::SecretKey::generate().public();
+    let mut peers = super::TeamPeersConfig::default();
+    peers.upsert(peer_a, "Alice", Vec::new(), Vec::new(), 1)?;
+    peers.upsert(peer_b, "Bob", Vec::new(), Vec::new(), 2)?;
+    peers.save(dir.path(), &core.state.host)?;
+
+    let mixed_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": tid,
+                "audience_kind": "peers",
+                "permission": "read",
+                "acl": [
+                    {"kind": "peer", "id": peer_a.to_string()},
+                    {"kind": "peer", "id": unpaired}
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("mixed peer share must fail immediately without prompting")
+    .expect_err("share including an unpaired peer must fail");
+    assert!(mixed_err.to_string().contains(&unpaired));
+
+    let (_, created) = run_team_share_with_human_decision(
+        &core,
+        &tid,
+        json!({
+            "op": "share",
+            "target_kind": "thread",
+            "target_id": tid,
+            "audience_kind": "peers",
+            "permission": "write",
+            "acl": [
+                {"kind": "peer", "id": peer_a.to_string()},
+                {"kind": "peer", "id": peer_b.to_string()}
+            ]
+        }),
+        true,
+    )
+    .await;
+    let share_id = created?["share"]["id"].as_str().unwrap().to_owned();
+
+    // Trying to add an unpaired peer on update must fail visibly without prompting.
+    let add_unpaired_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "update",
+                "id": share_id,
+                "acl": [
+                    {"kind": "peer", "id": peer_a.to_string()},
+                    {"kind": "peer", "id": peer_b.to_string()},
+                    {"kind": "peer", "id": unpaired}
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("adding unpaired peer must fail immediately without prompting")
+    .expect_err("adding unpaired peer on update must fail");
+    assert!(add_unpaired_err.to_string().contains(&unpaired));
+
+    // After unpairing both peers, widening (`read -> write` or `pause_writes(false)`) MUST fail
+    // visibly before prompting, while narrowing, pausing writes, and revoking still work cleanly.
+    super::peers_config::remove_peers_file(dir.path())?;
+    let narrowed = run_team_share(
+        &core,
+        &tid,
+        json!({
+            "op": "update",
+            "id": share_id,
+            "permission": "read",
+            "acl": [{"kind": "peer", "id": peer_a.to_string()}]
+        }),
+    )
+    .await?;
+    assert_eq!(narrowed["share"]["acl"].as_array().unwrap().len(), 1);
+    assert_eq!(narrowed["share"]["permission"], "read");
+
+    let widen_unpaired_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({
+                "op": "update",
+                "id": share_id,
+                "permission": "write"
+            }),
+        ),
+    )
+    .await
+    .expect("widening existing Peers share with unpaired peer must fail immediately")
+    .expect_err("widening Peers share after unpairing peer must fail");
+    assert!(widen_unpaired_err.to_string().contains("not paired"));
+
+    let paused = run_team_share(
+        &core,
+        &tid,
+        json!({"op": "pause_writes", "id": share_id, "paused": true}),
+    )
+    .await?;
+    assert_eq!(paused["share"]["writesPaused"], true);
+    let revoked = run_team_share(&core, &tid, json!({"op": "revoke", "id": share_id})).await?;
+    assert_eq!(revoked["revoked"]["targetId"], tid);
+
+    // 5. PauseWrites(paused=false) refuses unreachable Emails share when hosted is off AND
+    //    unreachable Peers share whose peer was removed (leaving empty or unpaired ACL).
+    let (paused_email_share, _) = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some("paused-email-unreachable".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: true,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Email,
+                id: "alice@example.com".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    let resume_email_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({"op": "pause_writes", "id": paused_email_share.id, "paused": false}),
+        ),
+    )
+    .await
+    .expect("resuming paused emails share with hosted off must fail immediately")
+    .expect_err("resuming paused emails share when hosted is off must fail");
+    assert!(resume_email_err.to_string().contains("Hosted team sharing"));
+    rpcs::revoke_live(&core, &paused_email_share.id).await?;
+
+    let (paused_peer_share, _) = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some("paused-peer-unreachable".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: true,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Peer,
+                id: peer_a.to_string(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    let resume_peer_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({"op": "pause_writes", "id": paused_peer_share.id, "paused": false}),
+        ),
+    )
+    .await
+    .expect("resuming paused peers share with unpaired peer must fail immediately")
+    .expect_err("resuming paused peers share when peer is unpaired must fail");
+    assert!(resume_peer_err.to_string().contains("not paired"));
+    // Removing the peer via DB cleanup leaves acl == [] and must also refuse unpause before prompting.
+    TeamSharingDb::open(dir.path(), &core.state.host)?
+        .remove_peer_acl_and_routes(&peer_a.to_string())?;
+    let resume_empty_acl_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_team_share(
+            &core,
+            &tid,
+            json!({"op": "pause_writes", "id": paused_peer_share.id, "paused": false}),
+        ),
+    )
+    .await
+    .expect("resuming paused peers share with empty ACL must fail immediately")
+    .expect_err("resuming paused peers share with empty ACL must fail");
+    assert!(
+        resume_empty_acl_err
+            .to_string()
+            .contains("No paired teammates")
+    );
+    rpcs::revoke_live(&core, &paused_peer_share.id).await?;
+
+    // 6. TOCTOU across ask_human: unpairing a peer while approval is pending fails closed on approve!
+    let mut peers2 = super::TeamPeersConfig::default();
+    peers2.upsert(peer_a, "Alice", Vec::new(), Vec::new(), 3)?;
+    peers2.save(dir.path(), &core.state.host)?;
+    let (c_toctou, t_toctou, p_toctou) = (core.clone(), tid.clone(), peer_a.to_string());
+    let toctou_task = tokio::spawn(async move {
+        run_team_share(
+            &c_toctou,
+            &t_toctou,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": t_toctou,
+                "audience_kind": "peers",
+                "permission": "read",
+                "acl": [{"kind": "peer", "id": p_toctou}]
+            }),
+        )
+        .await
+    });
+    let toctou_req = wait_for_pending_approval(&core, &tid).await;
+    // Unpair peer while approval card is waiting for the user.
+    super::peers_config::remove_peers_file(dir.path())?;
+    run_action(
+        &core,
+        Actor::User,
+        Action::Approve {
+            id: tid.clone(),
+            request: toctou_req,
+            allow: true,
+            for_thread: false,
+            answers: Default::default(),
+        },
+    )
+    .await?;
+    let toctou_err = toctou_task
+        .await?
+        .expect_err("approving stale prompt after peer unpair must fail closed");
+    assert!(toctou_err.to_string().contains("not paired"));
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .and_then(|d| d.get_share_by_target(ShareTargetKind::Thread, &tid).ok())
+            .flatten()
+            .is_none(),
+        "stale approval after peer unpair must not persist a share"
+    );
+
+    // Same TOCTOU check for hosted_directory_enabled toggled off while Org approval is pending.
+    enable_hosted_stub(&core, "test-toctou-hosted-dir")?;
+    let (c_h, t_h) = (core.clone(), tid.clone());
+    let hosted_toctou_task = tokio::spawn(async move {
+        run_team_share(
+            &c_h,
+            &t_h,
+            json!({
+                "op": "share",
+                "target_kind": "thread",
+                "target_id": t_h,
+                "audience_kind": "org",
+                "permission": "read"
+            }),
+        )
+        .await
+    });
+    let hosted_req = wait_for_pending_approval(&core, &tid).await;
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = false;
+    run_action(
+        &core,
+        Actor::User,
+        Action::Approve {
+            id: tid.clone(),
+            request: hosted_req,
+            allow: true,
+            for_thread: false,
+            answers: Default::default(),
+        },
+    )
+    .await?;
+    let hosted_toctou_err = hosted_toctou_task
+        .await?
+        .expect_err("approving stale Org prompt after disabling hosted sharing must fail closed");
+    assert!(
+        hosted_toctou_err
+            .to_string()
+            .contains("Hosted team sharing")
+    );
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .and_then(|d| d.get_share_by_target(ShareTargetKind::Thread, &tid).ok())
+            .flatten()
+            .is_none()
+    );
     Ok(())
 }

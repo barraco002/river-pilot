@@ -54,6 +54,7 @@ export const KEPT_STORAGE = [
   'river-pilot-right',
   'river-pilot-pane-left',
   'river-pilot-pane-right',
+  'river-pilot-prs-detail',
   'river-pilot-sidebar-focus',
   'river-pilot-status-needs-height',
   'river-pilot-analytics-view',

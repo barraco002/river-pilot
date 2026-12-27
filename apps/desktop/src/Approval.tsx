@@ -13,6 +13,16 @@ import { focusElsewhereInPane } from './splitView';
 import type { Item } from './types';
 import { midDraft } from './waiting';
 
+export interface TeamShareRecipient {
+  kind: string;
+  id: string;
+}
+
+export interface TeamShareThreadRef {
+  id: string;
+  title: string;
+}
+
 /** What an approval asks the user to allow. */
 export type ApprovalAsk =
   | { kind: 'command'; command: string; description: string; folder: string }
@@ -38,6 +48,23 @@ export type ApprovalAsk =
       audienceWidens?: boolean;
       approvalNote?: string;
       imagesLeftOut?: ShareImageLeftOut[];
+    }
+  | {
+      kind: 'team_share';
+      action: 'share' | 'update' | 'resume_writes' | 'warp_assign' | 'warp_spawn';
+      shareId?: string;
+      targetKind: string;
+      targetId: string;
+      targetTitle: string;
+      audienceKind: string;
+      recipients: TeamShareRecipient[];
+      permission: string;
+      writesPaused: boolean;
+      hostIds: string[];
+      newlySharedThreads?: TeamShareThreadRef[];
+      newThreadTitle?: string;
+      callerThread?: string;
+      summary?: string;
     }
   | { kind: 'tool'; name: string; fields: [string, string][] }
   /** A request that names no tool. */
@@ -82,6 +109,110 @@ function decode(text: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+const TEAM_SHARE_APPROVAL_PREFIX = 'team-share-human-only:';
+
+function isTeamShareApprovalId(id: string | undefined): boolean {
+  if (!id) return false;
+  if (id.startsWith(TEAM_SHARE_APPROVAL_PREFIX)) return true;
+  const colon = id.indexOf(':');
+  return colon >= 0 && id.slice(colon + 1).startsWith(TEAM_SHARE_APPROVAL_PREFIX);
+}
+
+/**
+ * Humanizes a bare snake_case tool identifier (`deploy_site` -> `deploy site`)
+ * or only the snake_case prefix before `: `, without corrupting underscores
+ * inside titles, emails, or other user data.
+ */
+function formatToolName(name: string): string {
+  if (/^[A-Za-z0-9_]+$/.test(name)) return name.replaceAll('_', ' ');
+  const prefixed = /^([A-Za-z0-9_]+)(:\s*)([\s\S]*)$/.exec(name);
+  if (prefixed) return `${prefixed[1].replaceAll('_', ' ')}${prefixed[2]}${prefixed[3]}`;
+  return name;
+}
+
+function parseTeamShareAsk(
+  item: Item,
+  name: string,
+  args: Record<string, unknown>,
+): Extract<ApprovalAsk, { kind: 'team_share' }> | undefined {
+  const recipients: TeamShareRecipient[] = (Array.isArray(args.acl) ? args.acl : []).flatMap(
+    (entry: unknown): TeamShareRecipient[] => {
+      const rec = record(entry);
+      const id = rec ? str(rec.id).trim() : '';
+      return id ? [{ kind: str(rec?.kind), id }] : [];
+    },
+  );
+  const hostIds = (Array.isArray(args.hostIds) ? args.hostIds : []).filter(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0,
+  );
+  const audienceKind = str(args.audienceKind);
+  const permission = str(args.permission);
+  const writesPaused = args.writesPaused === true;
+
+  if (name === 'team_share' || name.startsWith('team_share:')) {
+    const op = str(args.op);
+    if (op && op !== 'share' && op !== 'update' && op !== 'pause_writes') return undefined;
+    const action = op === 'pause_writes' ? 'resume_writes' : op === 'update' ? 'update' : 'share';
+    const shareId = str(args.id);
+    const summaryText = name.startsWith('team_share:')
+      ? name.slice('team_share:'.length).trim()
+      : '';
+    return {
+      kind: 'team_share',
+      action,
+      ...(shareId ? { shareId } : {}),
+      targetKind: str(args.targetKind),
+      targetId: str(args.targetId),
+      targetTitle: str(args.targetTitle),
+      audienceKind,
+      recipients,
+      permission,
+      writesPaused,
+      hostIds,
+      ...(summaryText ? { summary: summaryText } : {}),
+    };
+  }
+
+  if (
+    name === 'warp' &&
+    (args.op === 'assign' || args.op === 'spawn') &&
+    (isTeamShareApprovalId(item.id) ||
+      isTeamShareApprovalId(item.request?.id) ||
+      (item.request?.reason === 'share' && typeof args.shareId === 'string'))
+  ) {
+    const shareId = str(args.shareId);
+    const newlySharedThreads: TeamShareThreadRef[] = (
+      Array.isArray(args.newlySharedThreads) ? args.newlySharedThreads : []
+    ).flatMap((entry: unknown): TeamShareThreadRef[] => {
+      const rec = record(entry);
+      if (!rec) return [];
+      const id = str(rec.id);
+      const threadTitle = str(rec.title);
+      return id || threadTitle ? [{ id, title: threadTitle }] : [];
+    });
+    const newThreadTitle = str(args.title);
+    const callerThread = str(args.callerThread);
+    return {
+      kind: 'team_share',
+      action: args.op === 'assign' ? 'warp_assign' : 'warp_spawn',
+      ...(shareId ? { shareId } : {}),
+      targetKind: 'warp',
+      targetId: str(args.warpId),
+      targetTitle: str(args.warpName),
+      audienceKind,
+      recipients,
+      permission,
+      writesPaused,
+      hostIds,
+      ...(args.op === 'assign' ? { newlySharedThreads } : {}),
+      ...(args.op === 'spawn' ? { newThreadTitle } : {}),
+      ...(callerThread ? { callerThread } : {}),
+    };
+  }
+
+  return undefined;
 }
 
 export function approvalAsk(item: Item): ApprovalAsk {
@@ -179,9 +310,11 @@ export function approvalAsk(item: Item): ApprovalAsk {
       ...(imagesLeftOut.length > 0 ? { imagesLeftOut } : {}),
     };
   }
+  const teamShare = parseTeamShareAsk(item, name, args);
+  if (teamShare) return teamShare;
   return {
     kind: 'tool',
-    name: name.replaceAll('_', ' '),
+    name: formatToolName(name),
     fields: Object.entries(args)
       .filter(([, value]) => value !== undefined && value !== null && value !== '')
       .map(([key, value]) => [
@@ -199,8 +332,88 @@ function title(ask: ApprovalAsk): string {
       ? 'Approval needed · edit a file'
       : 'Approval needed · write a file';
   if (ask.kind === 'share') return 'Approval needed · share artifact';
+  if (ask.kind === 'team_share') {
+    if (ask.action === 'resume_writes') {
+      if (ask.targetKind === 'warp') return 'Approval needed · resume teammate messages on warp';
+      if (ask.targetKind === 'thread')
+        return 'Approval needed · resume teammate messages on thread';
+      return 'Approval needed · resume teammate messages';
+    }
+    if (ask.action === 'warp_assign') return 'Approval needed · move into shared warp';
+    if (ask.action === 'warp_spawn') return 'Approval needed · create thread in shared warp';
+    if (ask.action === 'update') {
+      if (ask.targetKind === 'warp') return 'Approval needed · update warp share';
+      if (ask.targetKind === 'thread') return 'Approval needed · update thread share';
+      return 'Approval needed · update team share';
+    }
+    if (ask.targetKind === 'warp') return 'Approval needed · share warp with teammates';
+    if (ask.targetKind === 'thread') return 'Approval needed · share thread with teammates';
+    return 'Approval needed · share with teammates';
+  }
   if (ask.kind === 'tool') return `Approval needed · ${ask.name}`;
   return 'Approval needed';
+}
+
+function teamShareWhy(ask: Extract<ApprovalAsk, { kind: 'team_share' }>): string {
+  const audience =
+    ask.audienceKind === 'org'
+      ? 'everyone in your organization'
+      : ask.audienceKind
+        ? 'the selected teammates'
+        : 'teammates with access to this share';
+
+  if (ask.action === 'resume_writes') {
+    const target =
+      ask.targetKind === 'warp'
+        ? 'shareable threads in this warp'
+        : ask.targetKind === 'thread'
+          ? 'this thread'
+          : 'this share';
+    return `Resuming messages lets ${audience} send messages to ${target} again (without user-only permissions). Requires confirmation.`;
+  }
+
+  if (ask.action === 'warp_assign' || ask.action === 'warp_spawn') {
+    const singleThread = ask.action === 'warp_spawn' || (ask.newlySharedThreads?.length ?? 0) === 1;
+    const subject =
+      ask.action === 'warp_assign'
+        ? singleThread
+          ? 'Moving this thread into this shared warp'
+          : 'Moving these threads into this shared warp'
+        : 'Creating a thread inside this shared warp';
+    const pronoun = singleThread ? 'it' : 'them';
+    const who =
+      ask.audienceKind === 'org'
+        ? 'everyone in your organization'
+        : ask.audienceKind
+          ? 'the selected teammates'
+          : 'the teammates this warp is shared with';
+    if (ask.permission === 'write') {
+      if (ask.writesPaused) {
+        return `${subject} lets ${who} read ${pronoun} (teammate messages are currently paused). Requires confirmation.`;
+      }
+      return `${subject} lets ${who} read and send messages to ${pronoun} (without user-only permissions). Requires confirmation.`;
+    }
+    if (ask.permission === 'read') {
+      return `${subject} lets ${who} read ${pronoun}, without sending messages. Requires confirmation.`;
+    }
+    return `${subject} exposes ${pronoun} to ${who}. Requires confirmation.`;
+  }
+
+  const scope =
+    ask.targetKind === 'warp'
+      ? 'every shareable thread in this warp, including threads added later'
+      : "this thread's conversation, records, and briefs";
+  const pronoun = ask.targetKind === 'warp' ? 'them' : 'it';
+  if (ask.permission === 'write') {
+    if (ask.writesPaused) {
+      return `Lets ${audience} read ${scope}; teammate messages are currently paused. Requires confirmation.`;
+    }
+    return `Lets ${audience} read ${scope} and send messages to ${pronoun} (without user-only permissions). Requires confirmation.`;
+  }
+  if (ask.permission === 'read') {
+    return `Lets ${audience} read ${scope}, without sending messages. Requires confirmation.`;
+  }
+  return `Sharing a ${ask.targetKind || 'thread or warp'} lets ${audience} read or message it. Requires confirmation.`;
 }
 
 /** The daemon capability that allows a request's rule for the rest of its thread. */
@@ -213,7 +426,7 @@ export const APPROVE_FOR_THREAD = 'approve_for_thread';
  */
 const RULES: Record<
   string,
-  { why: string | ((ask: ApprovalAsk) => string); always?: string; holds?: string }
+  { why: string | ((ask: ApprovalAsk, item: Item) => string); always?: string; holds?: string }
 > = {
   edits: {
     why: 'Settings ask before every file edit.',
@@ -252,7 +465,12 @@ const RULES: Record<
     holds: 'This thread installs/launches apps and opens URLs on simulators without asking.',
   },
   share: {
-    why: 'Sharing an artifact publishes it outside River Pilot and requires confirmation.',
+    why: (ask, item) =>
+      ask.kind === 'team_share'
+        ? teamShareWhy(ask)
+        : isTeamShareApprovalId(item.id) || isTeamShareApprovalId(item.request?.id)
+          ? 'Sharing a thread or warp lets the selected teammates read or message it. Requires confirmation.'
+          : 'Sharing an artifact publishes it outside River Pilot and requires confirmation.',
   },
 };
 
@@ -278,6 +496,8 @@ function summary(ask: ApprovalAsk): string {
   if (ask.kind === 'command') return ask.command.trim().split('\n')[0];
   if (ask.kind === 'edit') return [...new Set(ask.edits.map((edit) => edit.path))].join(', ');
   if (ask.kind === 'share') return ask.title || ask.target || 'share artifact';
+  if (ask.kind === 'team_share')
+    return ask.targetTitle || ask.targetId || ask.shareId || 'team share';
   if (ask.kind === 'tool') return ask.name;
   return ask.text.split('\n')[0];
 }
@@ -416,6 +636,159 @@ function ShareApprovalDetails({
   );
 }
 
+function TeamShareApprovalDetails({ ask }: { ask: Extract<ApprovalAsk, { kind: 'team_share' }> }) {
+  const isWarpWiden = ask.action === 'warp_assign' || ask.action === 'warp_spawn';
+  const showTarget = Boolean(ask.targetTitle || ask.targetId);
+  const showAudience = Boolean(ask.audienceKind || ask.recipients.length > 0);
+  const showAccess = Boolean(ask.permission || ask.action === 'resume_writes');
+  const newlyShared = ask.newlySharedThreads ?? [];
+  const hasStructured =
+    showTarget ||
+    showAudience ||
+    showAccess ||
+    newlyShared.length > 0 ||
+    ask.action === 'warp_spawn' ||
+    Boolean(ask.callerThread) ||
+    ask.hostIds.length > 0;
+
+  if (!hasStructured && ask.summary) {
+    return <p className="approval-text">{ask.summary}</p>;
+  }
+
+  const audienceBadgeLabel =
+    ask.audienceKind === 'org'
+      ? 'Everyone in your organization (Company)'
+      : ask.audienceKind === 'emails'
+        ? 'Specific teammates'
+        : ask.audienceKind === 'peers'
+          ? 'Paired teammates'
+          : ask.audienceKind;
+  const emailRecipients = ask.recipients.filter((r) => r.kind !== 'peer').map((r) => r.id);
+  const peerRecipients = ask.recipients.filter((r) => r.kind === 'peer').map((r) => r.id);
+
+  const isWriteActive =
+    ask.action === 'resume_writes' || (ask.permission === 'write' && !ask.writesPaused);
+  const accessLabel =
+    ask.action === 'resume_writes'
+      ? 'Read & message (resuming messages)'
+      : ask.permission === 'write'
+        ? ask.writesPaused
+          ? 'Read & message (messages paused)'
+          : 'Read & message'
+        : ask.permission === 'read'
+          ? 'Read-only'
+          : ask.permission;
+
+  return (
+    <dl className="approval-fields approval-share">
+      {showTarget && (
+        <div>
+          <dt>{isWarpWiden ? 'Shared warp' : 'Target'}</dt>
+          <dd>
+            {ask.targetTitle && <span>{ask.targetTitle}</span>}
+            {ask.targetId && ask.targetId !== ask.targetTitle && (
+              <code className="approval-share-ref">{ask.targetId}</code>
+            )}
+            {ask.targetKind && <span className="approval-share-kind">{ask.targetKind}</span>}
+          </dd>
+        </div>
+      )}
+      {ask.action === 'warp_assign' && newlyShared.length > 0 && (
+        <div>
+          <dt>{newlyShared.length === 1 ? 'Newly shared thread' : 'Newly shared threads'}</dt>
+          <dd>
+            {newlyShared.map((thread, index) => (
+              <span key={`${thread.id}:${index}`}>
+                {thread.title && <span>{thread.title}</span>}
+                {thread.id && thread.id !== thread.title && (
+                  <>
+                    {thread.title ? ' ' : ''}
+                    <code className="approval-share-ref">{thread.id}</code>
+                  </>
+                )}
+                {index < newlyShared.length - 1 ? ', ' : ''}
+              </span>
+            ))}
+          </dd>
+        </div>
+      )}
+      {ask.action === 'warp_spawn' && (
+        <div>
+          <dt>New thread</dt>
+          <dd>{ask.newThreadTitle || '(untitled thread)'}</dd>
+        </div>
+      )}
+      {showAudience && (
+        <div>
+          <dt>Audience</dt>
+          <dd>
+            {audienceBadgeLabel && (
+              <span
+                className={
+                  ask.audienceKind === 'org'
+                    ? 'share-audience-badge share-audience-warning'
+                    : 'share-audience-badge'
+                }
+                data-audience={ask.audienceKind || undefined}
+              >
+                {audienceBadgeLabel}
+              </span>
+            )}
+            {emailRecipients.length > 0 && <span>{emailRecipients.join(', ')}</span>}
+            {peerRecipients.map((peerId) => (
+              <code key={peerId} className="approval-share-ref">
+                {peerId}
+              </code>
+            ))}
+            {(ask.audienceKind === 'emails' || ask.audienceKind === 'peers') &&
+              emailRecipients.length === 0 &&
+              peerRecipients.length === 0 && <span className="muted">(none)</span>}
+          </dd>
+        </div>
+      )}
+      {ask.callerThread && (
+        <div>
+          <dt>Requested by</dt>
+          <dd>
+            <code className="approval-share-ref">{ask.callerThread}</code>
+          </dd>
+        </div>
+      )}
+      {showAccess && accessLabel && (
+        <div>
+          <dt>Access</dt>
+          <dd>
+            <span
+              className={
+                isWriteActive
+                  ? 'share-audience-badge share-audience-warning'
+                  : 'share-audience-badge'
+              }
+              data-permission={
+                ask.action === 'resume_writes' ? 'write' : ask.permission || undefined
+              }
+            >
+              {accessLabel}
+            </span>
+          </dd>
+        </div>
+      )}
+      {ask.hostIds.length > 0 && (
+        <div>
+          <dt>{ask.hostIds.length === 1 ? 'Host' : 'Hosts'}</dt>
+          <dd>
+            {ask.hostIds.map((hostId) => (
+              <code key={hostId} className="approval-share-ref">
+                {hostId}
+              </code>
+            ))}
+          </dd>
+        </div>
+      )}
+    </dl>
+  );
+}
+
 function Asked({ ask, threadId, host }: { ask: ApprovalAsk; threadId: string; host?: string }) {
   if (ask.kind === 'command')
     return (
@@ -450,6 +823,9 @@ function Asked({ ask, threadId, host }: { ask: ApprovalAsk; threadId: string; ho
     );
   if (ask.kind === 'share') {
     return <ShareApprovalDetails ask={ask} threadId={threadId} host={host} />;
+  }
+  if (ask.kind === 'team_share') {
+    return <TeamShareApprovalDetails ask={ask} />;
   }
   if (ask.kind === 'tool')
     return (
@@ -546,7 +922,7 @@ export function ApprovalPanel({
           <Asked ask={ask} threadId={threadId} host={effectiveHost} />
           {rule && (
             <p className="approval-reason">
-              {typeof rule.why === 'function' ? rule.why(ask) : rule.why}
+              {typeof rule.why === 'function' ? rule.why(ask, open) : rule.why}
             </p>
           )}
           <div className="approval-actions">

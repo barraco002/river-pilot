@@ -8,6 +8,7 @@ use crate::{
     app::Core,
     model::{Attachment, Placement, RuntimeEvent, Skill, Status},
     store::{Store, rows},
+    team_sharing::{carried_hosted_prev_req, enqueue_hosted_followup, existing_hosted_followup_ok},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
@@ -194,6 +195,7 @@ pub(crate) struct EnqueueFields {
     pub(crate) build_plan: Option<(String, u64)>,
     pub(crate) interrupted_at: Option<String>,
     pub(crate) message: Option<crate::message::Message>,
+    pub(crate) hosted_owner: Option<String>,
 }
 
 /// As `submit`, from an action someone took: `by_user` when the user took
@@ -319,11 +321,14 @@ pub(crate) fn submit_as(
                         core.runtime().spawn(async { Ok(()) }),
                     ));
                 }
+                let prev = carried_hosted_prev_req(&store, id)?;
                 let scheduled_caller = store
                     .carried_external_team_caller(id)?
                     .unwrap_or(crate::delegation::Caller::User);
-                store.enqueue_request_with(
+                let Some((msg, alerts)) = enqueue_hosted_followup(
+                    &mut store,
                     id,
+                    prev.as_deref(),
                     prompt,
                     skills,
                     attachments,
@@ -335,6 +340,10 @@ pub(crate) fn submit_as(
                         ..Default::default()
                     },
                 )?
+                else {
+                    return Ok((String::new(), core.runtime().spawn(async { Ok(()) })));
+                };
+                (msg, alerts)
             }
             RequestOrigin::PageReply { request, page } => {
                 page.validate()?;
@@ -595,14 +604,18 @@ pub(crate) fn submit_restart_notice(
             return Ok(true);
         }
         store.writable(id)?;
+        let prev = carried_hosted_prev_req(&store, id)?;
         let carried_external = store.carried_external_team_caller(id)?;
         let text = build_text(&store, carried_external.is_some())?;
-        let (_, mut dismissed_alerts) = store.enqueue_request_with(
+        let restart_caller = carried_external.unwrap_or(crate::delegation::Caller::User);
+        let Some((_restart_msg, mut dismissed_alerts)) = enqueue_hosted_followup(
+            &mut store,
             id,
+            prev.as_deref(),
             text.clone(),
             Vec::new(),
             Vec::new(),
-            carried_external.unwrap_or(crate::delegation::Caller::User),
+            restart_caller,
             None,
             EnqueueFields {
                 scheduled: true,
@@ -611,7 +624,10 @@ pub(crate) fn submit_restart_notice(
                 }),
                 ..Default::default()
             },
-        )?;
+        )?
+        else {
+            return Ok(true);
+        };
         for item in &mut dismissed_alerts {
             store.set_item_seq(item)?;
         }
@@ -1591,7 +1607,23 @@ impl Store {
         id: &str,
         request: String,
     ) -> Result<(QueuedMessage, Vec<Value>)> {
+        self.enqueue_resume_checked(id, request)?
+            .context("External team request is no longer authorized to resume")
+    }
+
+    pub(crate) fn enqueue_resume_checked(
+        &mut self,
+        id: &str,
+        request: String,
+    ) -> Result<Option<(QueuedMessage, Vec<Value>)>> {
         self.writable(id)?;
+        let check_existing = |store: &mut Store, existing: QueuedMessage| {
+            if !existing_hosted_followup_ok(store, id, &existing.id)? {
+                let _ = store.cancel_external_team_request_by_id(id, &existing.id)?;
+                return Ok(None);
+            }
+            Ok(Some((existing, Vec::new())))
+        };
         // A resume already recorded for this interruption — under this id
         // (startup, a setting change) or any other (the Resume button) —
         // is that resume, whatever its prompt's clock said: one recovery
@@ -1604,7 +1636,7 @@ impl Store {
         if let Some(existing) = self.queued_or_delivered(id, &request)?.filter(|existing| {
             existing.state == QueueState::Sending || self.queued_message(id, &existing.id).is_err()
         }) {
-            return Ok((existing, Vec::new()));
+            return check_existing(self, existing);
         }
         let thread = self.thread(id)?;
         let gateway = thread.status == Status::Failed && thread.failed_on.is_some();
@@ -1639,7 +1671,7 @@ impl Store {
                     && queued.interrupted_at.as_deref() == Some(interrupted_at)
             })
         {
-            return Ok((sending, Vec::new()));
+            return check_existing(self, sending);
         }
         self.resume_blocked(&thread)?;
         // Eligible: a resume already waiting for this interruption (including a
@@ -1647,7 +1679,7 @@ impl Store {
         // cleared on the first press), under this id or another's, is that
         // resume.
         if let Some(existing) = self.queued_or_delivered(id, &request)? {
-            return Ok((existing, Vec::new()));
+            return check_existing(self, existing);
         }
         if let Some(interrupted_at) = known_interrupted_at.as_deref()
             && let Some(pending) = self
@@ -1655,7 +1687,7 @@ impl Store {
                 .into_iter()
                 .find(|queued| queued.interrupted_at.as_deref() == Some(interrupted_at))
         {
-            return Ok((pending, Vec::new()));
+            return check_existing(self, pending);
         }
         if !(thread.status == Status::Disconnected || gateway || quota) {
             bail!(
@@ -1663,6 +1695,7 @@ impl Store {
                 thread.status
             );
         }
+        let prev = carried_hosted_prev_req(self, id)?;
         let caller = self.resume_caller(&thread)?;
         let now = self.now()?;
         let (interrupted_at, prompt) = match &thread.failed_on {
@@ -1687,8 +1720,10 @@ impl Store {
         let carried = !self
             .requests(id, crate::delegation::RequestState::Active)?
             .is_empty();
-        let (message, alerts) = self.enqueue_request_with(
+        enqueue_hosted_followup(
+            self,
             id,
+            prev.as_deref(),
             prompt,
             Vec::new(),
             Vec::new(),
@@ -1705,8 +1740,7 @@ impl Store {
                 }),
                 ..Default::default()
             },
-        )?;
-        Ok((message, alerts))
+        )
     }
 
     /// Records that a turn was cut short (by Stop All) the way a restart
@@ -2007,6 +2041,7 @@ impl Store {
             typed: fields.typed,
             joined: fields.joined,
             external_team_caller: None,
+            hosted_owner: fields.hosted_owner,
         };
         let clear_reminder = fields.clear_reminder;
         let clear_quota_backoff = fields.clear_quota_backoff;

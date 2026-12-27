@@ -552,6 +552,7 @@ impl Core {
                             crate::phones::configure(&phones_core);
                         });
                     }
+                    crate::team_sharing::sync_hosted_session(&core);
                     crate::team_sharing::sync_directory_reconcile_worker(&core);
                     let changed = crate::providers::sync_session_source(&core, account, || {
                         match core.state.sign_ins.get(account) {
@@ -578,6 +579,7 @@ impl Core {
                 }
                 linked.own_changed(account);
             }));
+        crate::team_sharing::sync_hosted_session(&core);
         crate::artifact_shares::register_active_core(&core);
         let _ = crate::team_sharing::rpcs::sync_share_fence(&core)
             .inspect_err(|e| tracing::warn!("sync team-sharing fence: {e:#}"));

@@ -32,8 +32,10 @@ const WAIT: Duration = Duration::from_secs(10);
 
 fn create_thread(core: &crate::app::Core, title: &str) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
+    let ws_dir = core.state.root.join("worktrees").join(&id);
+    std::fs::create_dir_all(&ws_dir)?;
     let ws = crate::model::Workspace {
-        cwd: core.state.root.to_string_lossy().into_owned(),
+        cwd: ws_dir.to_string_lossy().into_owned(),
         repository: None,
         branch: None,
         head: None,

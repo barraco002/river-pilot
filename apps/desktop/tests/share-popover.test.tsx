@@ -206,7 +206,6 @@ const dummyUpdates: Updates = {
   check: vi.fn(),
   setChannel: vi.fn(),
   install: vi.fn(),
-  checksEnded: 0,
   failure: { shown: null, dismiss: vi.fn() },
   goingBack: null,
   goBack: vi.fn(),

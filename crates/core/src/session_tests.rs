@@ -2636,6 +2636,7 @@ async fn a_kill_request_tells_watchers_once_and_keeps_every_young_receipt() -> R
             typed: false,
             joined: false,
             external_team_caller: None,
+            hosted_owner: None,
         };
         store.conn.execute(
             "INSERT INTO requests VALUES(?1,?2,?3)",

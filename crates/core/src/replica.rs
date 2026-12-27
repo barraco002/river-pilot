@@ -1725,7 +1725,7 @@ pub fn apply(core: &Core, peer: &str, event: &str, payload: &Value) -> Result<()
                 };
                 let mut stop_external = crate::team_sharing::RevokedExternalTurns::default();
                 for wid in &accepted {
-                    match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, wid) {
+                    match crate::team_sharing::on_warp_deleted(core, &mut store, wid) {
                         Ok(rev) => stop_external.extend(rev),
                         Err(error) => {
                             tracing::warn!(
@@ -2342,7 +2342,7 @@ pub fn apply_snapshot_known(
         )?;
         let mut stop_external = crate::team_sharing::RevokedExternalTurns::default();
         for wid in &applied.dissolved_warps {
-            match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, wid) {
+            match crate::team_sharing::on_warp_deleted(core, &mut store, wid) {
                 Ok(rev) => stop_external.extend(rev),
                 Err(error) => {
                     tracing::warn!(

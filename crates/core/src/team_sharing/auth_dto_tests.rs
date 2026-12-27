@@ -687,7 +687,7 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
     })?;
     drop(db);
 
-    let ctx = ExternalTeamAuthContext;
+    let ctx = ExternalTeamAuthContext::default();
     let peer = ExternalCallerIdentity::peer("peer-alice");
 
     // Hold `core.state.store` write lock while EVERY read executes via `core.state.reader`.

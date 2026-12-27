@@ -953,7 +953,7 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
             None,
         )?;
 
-        let rev = on_warp_deleted(dir.path(), &mut store, &warp_id)?;
+        let rev = on_warp_deleted(&core, &mut store, &warp_id)?;
         assert_eq!(
             rev.running_external,
             vec![(tid_warp_ext.clone(), ext_active.id.clone())]
@@ -1033,7 +1033,7 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
             Caller::external_team(&peer, &s_w_iso.id, "ext-w-iso-q"),
             None,
         )?;
-        let rev = on_warp_deleted(dir.path(), &mut store, &w_iso.id)?;
+        let rev = on_warp_deleted(&core, &mut store, &w_iso.id)?;
         assert!(
             rev.running_external.is_empty(),
             "deleting unrelated warp must NOT stop active thread-share turn: {:?}",

@@ -31,9 +31,36 @@
 .prs-columns {
   display: grid;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 440px);
+  /* The list keeps at least 40% however wide the details are dragged. */
+  grid-template-columns: minmax(0, 1fr) min(var(--prs-detail, 520px), 60%);
+  position: relative;
   min-height: 0;
   border-top: 1px solid var(--border);
+}
+/* The line between the list and the details, with room either side to grab. */
+.prs-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: calc(min(var(--prs-detail, 520px), 60%) - 4px);
+  z-index: 1;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.prs-resizer::after {
+  content: '';
+  position: absolute;
+  inset: 0 3px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+.prs-resizer:hover::after,
+.prs-resizer:focus-visible::after {
+  background: var(--accent);
+}
+.prs-resizer:focus-visible {
+  outline: none;
 }
 .prs-list {
   min-height: 0;
@@ -122,12 +149,15 @@
   white-space: nowrap;
 }
 .prs-state {
+  display: flex;
   grid-row: 2;
   grid-column: 2 / 4;
+  gap: 4px;
   overflow: hidden;
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+/* The words come lower-cased from the merge state; a chip starts with a capital. */
+.prs-state > .thread-prs-row-status::first-letter {
+  text-transform: uppercase;
 }
 .prs-thread {
   grid-row: 2;
@@ -136,54 +166,18 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.prs-row[data-group='ready'] .prs-state {
-  color: var(--success);
-}
-.prs-row[data-group='blocked'] .prs-state {
-  color: var(--error);
-}
 .prs-detail {
   display: flex;
   flex-direction: column;
+  /* The spacing of a thread's PR tab, which draws the same inspector. */
   gap: 14px;
   min-height: 0;
-  padding: 16px 0 20px 16px;
-  overflow: auto;
-  border-left: 1px solid var(--border);
-}
-.prs-detail > header {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-.prs-detail h2 {
-  margin: 0;
-  font-size: 14px;
-  line-height: 20px;
-  overflow-wrap: anywhere;
-}
-.prs-detail dl {
-  display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
-  gap: 6px 10px;
-  margin: 0;
-}
-.prs-detail dt {
-  color: var(--subtle);
-}
-.prs-detail dd {
   min-width: 0;
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-.prs-detail dd .pr-merge-state {
-  margin: 0;
-  font-size: 12px;
-  white-space: normal;
-}
-.prs-detail dd .property {
-  padding: 0;
-  font-size: 12px;
+  padding: 16px 0 20px 16px;
+  /* Its … button reaches a little past the edge to line its dots up; that is not a reason to scroll sideways. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-left: 1px solid var(--border);
 }
 .prs-link {
   max-width: 100%;
@@ -204,64 +198,6 @@
   background: transparent;
   text-decoration: underline;
 }
-.prs-checks {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-}
-.prs-checks h3 {
-  display: flex;
-  justify-content: space-between;
-  margin: 0 0 6px;
-  font-size: 12px;
-  line-height: 16px;
-}
-.prs-checks h3 span,
-.prs-check-result {
-  color: var(--subtle);
-  font-weight: 400;
-}
-.prs-checks ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.prs-checks li {
-  display: grid;
-  grid-template-columns: 6px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  min-height: 26px;
-}
-.prs-checks li > :nth-child(2) {
-  justify-self: start;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.prs-checks li[data-check='failed'] .prs-check-result {
-  color: var(--error);
-}
-.prs-checks p {
-  margin: 0;
-}
-.prs-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.prs-actions button,
-.prs-actions .property {
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 12px;
-}
-.prs-actions button:hover {
-  background: var(--hover);
-}
 @container destination (max-width: 760px) {
   .prs-columns {
     display: block;
@@ -270,6 +206,9 @@
   .prs-list {
     padding-right: 0;
     overflow: visible;
+  }
+  .prs-resizer {
+    display: none;
   }
   .prs-detail {
     padding-left: 0;

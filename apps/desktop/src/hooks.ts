@@ -46,6 +46,8 @@ export const Actions = createContext<ThreadActions>(localActions);
  */
 export interface FileAccess {
   local: boolean;
+  /** When false, disables local/remote media stream reads (used for untrusted external teammate text). */
+  allowMedia?: boolean;
   /** The image as a data: URL, and the path it was read from on its host. */
   readImage(
     path: string,
@@ -77,6 +79,19 @@ export const localFiles: FileAccess = {
   heldImage,
   readAttachmentPreview,
   heldAttachmentPreview,
+};
+/**
+ * File access for untrusted external teammate text: never resolves local file
+ * paths, never reads local images/media, and never offers local filesystem actions.
+ */
+export const externalFiles: FileAccess = {
+  local: false,
+  allowMedia: false,
+  readImage: () => Promise.reject(new Error('External teammate messages cannot read local images')),
+  heldImage: () => undefined,
+  readAttachmentPreview: () =>
+    Promise.reject(new Error('External teammate messages cannot read local attachments')),
+  heldAttachmentPreview: () => undefined,
 };
 /** The host the files around the current surface are on; `null` is this machine. */
 export const FileHost = createContext<string | null>(null);

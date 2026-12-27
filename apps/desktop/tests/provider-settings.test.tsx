@@ -85,7 +85,6 @@ function signedOut(): ChatgptStatus {
 
 const updates: Updates = {
   status: null,
-  checksEnded: 0,
   failure: { shown: null, dismiss: vi.fn() },
   goingBack: null,
   goBack: vi.fn(),

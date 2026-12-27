@@ -16,7 +16,7 @@ import {
 } from '../src/mentionedPrs';
 import { openLink } from '../src/openLink';
 import { RecordPane } from '../src/RecordPane';
-import { ThreadPrsPane } from '../src/ThreadPrsPane';
+import { plainSnippet, ThreadPrsPane } from '../src/ThreadPrsPane';
 import { defaultConfig, type Thread } from '../src/types';
 import { openThreadPr } from '../src/workspace';
 
@@ -233,6 +233,17 @@ describe('mentionedPrs helpers', () => {
   });
 });
 
+/** What the selected PR's … menu offers: opens it, reads it, and closes it again. */
+async function moreActions(scope: Element): Promise<string[]> {
+  const more = scope.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!;
+  await act(async () => more.click());
+  const labels = [...document.querySelectorAll('[role="menuitem"]')].map(
+    (item) => item.textContent?.trim() ?? '',
+  );
+  await act(async () => more.click());
+  return labels;
+}
+
 describe('ThreadPrsPane', () => {
   it('hydrates only uncached mentioned PRs, drops notPr items, separates Owned vs Mentioned, and supports click/cmd-click/jump/multi-mention', async () => {
     const reply = sampleReply();
@@ -303,7 +314,7 @@ describe('ThreadPrsPane', () => {
     // Initially #418 (Owned) is selected -> shows status pill and Detach button, no redundant "Owned" eyebrow label
     const inspector = container.querySelector('.thread-prs-inspector')!;
     expect(inspector.querySelector('.thread-prs-status-pill')?.textContent).toBe('Checks passed');
-    expect(inspector.textContent).toContain('Detach');
+    expect(await moreActions(inspector)).toEqual(['Copy link', 'Detach']);
     expect(inspector.querySelector('.thread-prs-other-thread')).toBeNull();
 
     // Regular click on infra#92 selects it in inspector and hides Detach (strictly non-owned)
@@ -314,7 +325,7 @@ describe('ThreadPrsPane', () => {
       infraRow.click();
     });
     expect(inspector.textContent).toContain('Update soak-test PVC mount options');
-    expect(inspector.textContent).not.toContain('Detach');
+    expect(await moreActions(inspector)).toEqual(['Copy link']);
     expect(inspector.querySelector('.prs-mentions-more')?.textContent).toContain('+1 more');
 
     // No buttons are nested inside role="option" (axe nested-interactive)
@@ -351,6 +362,30 @@ describe('ThreadPrsPane', () => {
     });
     expect(onJump).toHaveBeenLastCalledWith('t-storage', 'm2');
 
+    // The controls that leave for GitHub open the user's own browser; the mention reads as text.
+    mockedOpenLink.mockClear();
+    const github = [...inspector.querySelectorAll<HTMLButtonElement>('.thread-prs-btn')].find(
+      (button) => button.textContent?.trim() === 'GitHub',
+    )!;
+    await act(async () => github.click());
+    expect(mockedOpenLink).toHaveBeenLastCalledWith(
+      'https://github.com/acme/infra/pull/92',
+      expect.objectContaining({ externalBrowser: true }),
+    );
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="Open PR #92 on GitHub"]')!
+        .click(),
+    );
+    expect(mockedOpenLink).toHaveBeenCalledTimes(2);
+    expect(mockedOpenLink.mock.calls[1][1]).toMatchObject({ externalBrowser: true });
+    expect(
+      plainSnippet('[#36807](https://github.com/acme/app/pull/36807) is merged into `main`.'),
+    ).toBe('#36807 is merged into main.');
+    expect(plainSnippet('See https://github.com/acme/app/pull/405, and **more**')).toBe(
+      'See acme/app#405, and more',
+    );
+
     // Ctrl-click (Linux/Win) opens GitHub directly without mutating ownership
     const mergedRow = container.querySelector<HTMLElement>(
       '[role="option"][data-pr-url="https://github.com/acme/app/pull/412"]',
@@ -384,7 +419,7 @@ describe('ThreadPrsPane', () => {
       listbox.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Home' }));
     });
     expect(inspector.textContent).toContain('Set WAL synchronous=NORMAL on store init');
-    expect(inspector.textContent).toContain('Detach');
+    expect(await moreActions(inspector)).toEqual(['Copy link', 'Detach']);
     await act(async () => {
       listbox.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
     });
@@ -1777,6 +1812,15 @@ describe('ThreadPrsPane', () => {
       inspector.querySelector<HTMLButtonElement>('.prs-gate-row-btn')!.click();
     });
     expect(inspector.querySelectorAll('.prs-check-item').length).toBe(3);
+    // A check's page is GitHub's: it opens in the user's own browser, not a tab here.
+    mockedOpenLink.mockClear();
+    await act(async () => {
+      inspector.querySelector<HTMLAnchorElement>('.prs-check-link')!.click();
+    });
+    expect(mockedOpenLink).toHaveBeenCalledExactlyOnceWith(
+      'https://github.com/acme/app/actions/3',
+      expect.objectContaining({ externalBrowser: true }),
+    );
 
     // 3. PR #803 owned by another thread: shows merge queue pill + clickable "From Other Feature" badge.
     await act(async () => {
@@ -1997,7 +2041,7 @@ describe('ThreadPrsPane', () => {
     expect(expandedNames[2]).toBe('passed-check-1');
   });
 
-  it('shows inline diffstats in rows and inspector, hides zero sides, and omits legacy rows', async () => {
+  it('shows the diffstat in the inspector and one status in each row', async () => {
     const now = new Date().toISOString();
     const reply: ThreadPrsReply = {
       repoUrl: 'https://github.com/acme/app',
@@ -2161,37 +2205,90 @@ describe('ThreadPrsPane', () => {
     expect(inspDiff.querySelector('.pr-diffstat-del')?.textContent).toBe('\u2212319');
     expect(inspDiff.querySelector('.pr-diffstat-files')?.textContent).toBe('· 24 files');
 
-    // List row #501 shows compact +1.5k −319 with exact tooltip.
-    const row501 = container.querySelector(
-      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/501"] .thread-prs-diffstat',
-    )!;
-    expect(row501.querySelector('.pr-diffstat-add')?.textContent).toBe('+1.5k');
-    expect(row501.querySelector('.pr-diffstat-del')?.textContent).toBe('\u2212319');
-    expect(row501.getAttribute('title')).toContain('319 deletions across 24 files');
+    // A row says one thing about its PR and leaves the counts to the inspector.
+    const rowText = (number: number) => {
+      const wrap = container.querySelector(
+        `.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/${number}"]`,
+      )!;
+      expect(wrap.querySelector('.pr-diffstat')).toBeNull();
+      return wrap.querySelectorAll('.thread-prs-row-status').length;
+    };
+    for (const number of [501, 502, 503, 504]) expect(rowText(number)).toBe(1);
+  });
 
-    // Pure-addition row #502 hides the zero side.
-    const row502 = container.querySelector(
-      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/502"] .thread-prs-diffstat',
-    )!;
-    expect(row502.querySelector('.pr-diffstat-add')?.textContent).toBe('+84');
-    expect(row502.querySelector('.pr-diffstat-del')).toBeNull();
-
-    // Binary/rename row #503 shows muted +0 −0 3f.
-    const row503 = container.querySelector(
-      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/503"] .thread-prs-diffstat',
-    )!;
-    expect(row503.textContent).toBe('+0\u221203f');
-
-    // Legacy row #504 without diffstat renders neither diffstat nor separator dot.
-    const row504Wrap = container.querySelector(
-      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/504"]',
-    )!;
-    expect(row504Wrap.querySelector('.thread-prs-diffstat')).toBeNull();
-    expect(row504Wrap.querySelector('.thread-prs-meta-sep')).toBeNull();
-    expect(
+  it('says what blocks a PR before what passed, in its row and its headline, and names a group only when there are two', async () => {
+    const now = new Date().toISOString();
+    const entry = (number: number, extra: Record<string, unknown>) => ({
+      url: `https://github.com/acme/app/pull/${number}`,
+      owner: 'acme',
+      repo: 'app',
+      number,
+      owned: true,
+      mentionCount: 0,
+      mentions: [],
+      pr: {
+        id: `pr-${number}`,
+        threadId: baseThread.id,
+        url: `https://github.com/acme/app/pull/${number}`,
+        number,
+        title: `PR ${number}`,
+        state: 'OPEN',
+        isDraft: false,
+        headRefName: `b-${number}`,
+        headRefOid: 'abc',
+        baseRefName: 'main',
+        checks: 'passed',
+        reviewDecision: 'APPROVED',
+        mergeable: 'MERGEABLE',
+        mergedAt: null,
+        lastCheckedAt: now,
+        error: null,
+        ...extra,
+      },
+      cachedAt: now,
+      needsRefresh: false,
+    });
+    mockedWorkflow.mockImplementation(async (_tid, operation) =>
+      operation === 'thread_prs'
+        ? {
+            repoUrl: 'https://github.com/acme/app',
+            owned: [
+              entry(901, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+              entry(902, { readyToMerge: true }),
+              entry(903, { isDraft: true, reviewDecision: 'REVIEW_REQUIRED' }),
+              entry(904, { state: 'MERGED', mergedAt: now }),
+            ],
+            mentioned: [],
+            totalMentioned: 0,
+            hasMore: false,
+          }
+        : {},
+    );
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    const status = (number: number) =>
       container.querySelector(
-        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/501"] .thread-prs-meta-sep',
-      ),
-    ).not.toBeNull();
+        `.thread-prs-row-wrap[data-pr-url$="/${number}"] .thread-prs-row-status`,
+      )!;
+    // Checks passed on #901 too, but conflicts are what its owner must act on.
+    expect(status(901).classList.contains('failed')).toBe(true);
+    expect(status(902).classList.contains('passed')).toBe(true);
+    expect(status(903).classList.contains('draft')).toBe(true);
+    expect(status(904).classList.contains('merged')).toBe(true);
+    await act(async () => {
+      container.querySelector<HTMLElement>('[role="option"][data-pr-url$="/901"]')!.click();
+    });
+    const headline = container.querySelector('.thread-prs-inspector .thread-prs-status-pill')!;
+    expect(headline.classList.contains('failed')).toBe(true);
+    expect(status(901).textContent).toBe('Conflicts');
+    expect(headline.textContent).toBe('Blocked by conflicts');
+    // One whole group needs no heading: the filter already counts it.
+    expect(container.querySelector('.thread-prs-group-head')).toBeNull();
   });
 });

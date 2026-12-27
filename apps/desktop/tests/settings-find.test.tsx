@@ -35,7 +35,6 @@ const updates: Updates = {
   check: vi.fn(),
   setChannel: vi.fn(),
   install: vi.fn(),
-  checksEnded: 0,
   goingBack: null,
   goBack: vi.fn(),
   cancelGoBack: vi.fn(),

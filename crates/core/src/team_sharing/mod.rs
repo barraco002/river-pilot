@@ -8,6 +8,9 @@ mod auth_dto_tests;
 pub mod config;
 pub mod db;
 pub mod dto;
+mod hosted_session;
+#[cfg(test)]
+mod hosted_session_tests;
 pub mod iroh_protocol;
 #[cfg(test)]
 mod iroh_tests;
@@ -32,12 +35,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use river_pilot_harness::tools::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::{app::Core, model::Thread};
 
+pub(crate) use hosted_session::*;
+pub use hosted_session::{HostedSession, sync_hosted_session};
 pub use river_pilot_net::{EndpointId, SecretKey};
 pub(crate) use rpcs::request_directory_reconcile;
 pub use rpcs::{
@@ -397,11 +402,15 @@ pub fn revoke_share_and_cancel_requests(
     store: &mut crate::store::Store,
     share_id: &str,
 ) -> Result<Option<ShareRevocation>> {
-    let _ = store.cancel_external_team_requests_for_share(share_id)?;
     let Some(mut db) = TeamSharingDb::open_if_exists(root)? else {
+        let _ = store.cancel_external_team_requests_for_share(share_id)?;
         return Ok(None);
     };
+    let ids = db.share_ids_with_aliases(share_id)?;
     let rev = db.revoke_share(share_id)?;
+    for cid in &ids {
+        let _ = store.cancel_external_team_requests_for_share(cid)?;
+    }
     set_fence_durable(store, db.requires_active_share_fence()?)?;
     Ok(rev)
 }
@@ -576,6 +585,16 @@ pub fn authorize_external_team_turn_for_owner(
                             min_share_set_version: None,
                         },
                     )? {
+                        Ok(a)
+                            if (a.share.audience_kind != AudienceKind::Peers
+                                || meta.caller.email.is_some()
+                                || meta.caller.verified_org)
+                                && !hosted_root_may_proceed(root, |s| {
+                                    hosted_may_proceed(store, &meta.id, s).unwrap_or(false)
+                                }) =>
+                        {
+                            false
+                        }
                         Ok(a) if a.share.audience_kind != AudienceKind::Peers => match hosted_owner
                         {
                             Some(sub) => {
@@ -896,6 +915,7 @@ pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> R
     }
     sync_active_shares_fence_at(root)?;
     // Update-then-revoke order: clear persisted/cached authorization BEFORE revoking live lines.
+    end_hosted_session_for_root(root);
     shared_offers(root).cancel_offer();
     shared_lines(root).revoke_all(&river_pilot_net::Close::new(
         river_pilot_net::CloseCode::TEAM_REVOKED,
@@ -969,15 +989,15 @@ pub(crate) async fn clear_hosted_directory_for_reset(core: &Core) {
     }
 }
 
-pub(crate) fn on_thread_purged(root: &Path, thread_id: &str) -> Result<()> {
-    if let Some(mut db) = TeamSharingDb::open_if_exists(root)? {
+pub(crate) fn on_thread_purged(core: &Core, thread_id: &str) -> Result<()> {
+    if let Some(mut db) = rpcs::open_mut(core)? {
         db.purge_thread(thread_id)?;
     }
     Ok(())
 }
 
-pub(crate) fn on_thread_blocked(root: &Path, thread_id: &str) -> Result<()> {
-    if let Some(mut db) = TeamSharingDb::open_if_exists(root)? {
+pub(crate) fn on_thread_blocked(core: &Core, thread_id: &str) -> Result<()> {
+    if let Some(mut db) = rpcs::open_mut(core)? {
         let _ = db.revoke_by_target(ShareTargetKind::Thread, thread_id)?;
     }
     Ok(())
@@ -991,16 +1011,20 @@ pub(crate) fn on_thread_blocked(root: &Path, thread_id: &str) -> Result<()> {
 pub(crate) struct RevokedExternalTurns {
     pub affected_threads: Vec<String>,
     pub running_external: Vec<(String, String)>,
+    pub canceled_requests: Vec<String>,
 }
 
 impl RevokedExternalTurns {
     pub(crate) fn extend(&mut self, other: Self) {
         self.affected_threads.extend(other.affected_threads);
         self.running_external.extend(other.running_external);
+        self.canceled_requests.extend(other.canceled_requests);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.affected_threads.is_empty() && self.running_external.is_empty()
+        self.affected_threads.is_empty()
+            && self.running_external.is_empty()
+            && self.canceled_requests.is_empty()
     }
 }
 
@@ -1009,19 +1033,22 @@ impl RevokedExternalTurns {
 /// affected threads plus exact `(thread_id, request_id)` pairs whose currently
 /// running external-team turn belongs to THIS deleted warp share.
 pub(crate) fn on_warp_deleted(
-    root: &Path,
+    core: &Core,
     store: &mut crate::store::Store,
     warp_id: &str,
 ) -> Result<RevokedExternalTurns> {
-    let Some(mut db) = TeamSharingDb::open_if_exists(root)? else {
+    let Some(mut db) = rpcs::open_mut(core)? else {
         return Ok(RevokedExternalTurns::default());
     };
     let Some(share) = db.get_share_by_target(ShareTargetKind::Warp, warp_id)? else {
         return Ok(RevokedExternalTurns::default());
     };
-    let revoked = rpcs::cancel_reqs(store, &share.id, None)?;
-    let _ = store.cancel_external_team_requests_for_share(&share.id)?;
-    let _ = db.revoke_share(&share.id)?;
+    let share_ids = db.share_ids_with_aliases(&share.id)?;
+    let revoked = rpcs::cancel_reqs_for_ids(store, &share_ids, None)?;
+    if let Err(error) = db.revoke_share(&share.id) {
+        tracing::warn!(warp = %warp_id, error = %format!("{error:#}"), "failed to revoke deleted warp team share");
+        return Ok(revoked);
+    }
     set_fence_durable(store, db.requires_active_share_fence()?)?;
     Ok(revoked)
 }
@@ -1031,6 +1058,7 @@ pub(crate) fn on_warp_deleted(
 /// under the delivery lock so neither an owner turn nor an unrelated
 /// still-authorized external turn is ever stopped).
 pub(crate) async fn finish_revoked_external_turns(core: &Core, revoked: &RevokedExternalTurns) {
+    iroh_transport::ack_outbox_replies(&core.state.root, &revoked.canceled_requests);
     for tid in &revoked.affected_threads {
         let _ = crate::queue::emit(core, tid);
     }
@@ -2390,6 +2418,25 @@ pub fn enqueue_external_turn(
     core: &Core,
     input: ExternalTurnInput<'_>,
 ) -> Result<AuthOutcome<String>> {
+    if input.caller.email.is_some() || input.caller.verified_org {
+        return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+    }
+    enqueue_external_turn_inner(core, input, None)
+}
+
+pub fn enqueue_hosted_external_turn(
+    core: &Core,
+    session: &Arc<HostedSession>,
+    input: ExternalTurnInput<'_>,
+) -> Result<AuthOutcome<String>> {
+    enqueue_external_turn_inner(core, input, Some(session))
+}
+
+fn enqueue_external_turn_inner(
+    core: &Core,
+    input: ExternalTurnInput<'_>,
+    hosted: Option<&Arc<HostedSession>>,
+) -> Result<AuthOutcome<String>> {
     if !matches!(
         input.kind,
         ExternalContextKind::Request | ExternalContextKind::Message
@@ -2423,8 +2470,12 @@ pub fn enqueue_external_turn(
         input.external_request_id,
     );
     let (queued_id, newly_enqueued) = {
+        let _share_guard = hosted.map(|_| rpcs::lock_share_mutations());
         let mut store = core.state.store.lock();
-        if let Err(reason) = evaluate_share_access(
+        if hosted.is_some_and(|s| !s.is_live()) {
+            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+        }
+        let access = match evaluate_share_access(
             &store,
             &db,
             &config,
@@ -2436,31 +2487,44 @@ pub fn enqueue_external_turn(
                 min_share_set_version: input.min_share_set_version,
             },
         )? {
-            return Ok(Err(reason));
-        }
+            Ok(a) => a,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let framed = frame_external_context(
             input.kind,
             &input.caller.peer_id,
             input.share_id,
             input.text,
         );
-        if let Some(existing) = store.queued_or_delivered(input.thread_id, &request_uuid)? {
-            if existing.prompt == framed {
-                (existing.id, false)
-            } else {
-                bail!(
+        let mut dedup_hit = None;
+        for cid in db.share_ids_with_aliases(&access.share.id)? {
+            let cu = external_turn_request_uuid(
+                &input.caller.peer_id,
+                &cid,
+                input.thread_id,
+                input.external_request_id,
+            );
+            if let Some(ex) = store.queued_or_delivered(input.thread_id, &cu)? {
+                let cf =
+                    frame_external_context(input.kind, &input.caller.peer_id, &cid, input.text);
+                ensure!(
+                    ex.prompt == cf,
                     "Conflicting payload for external request `{}`",
                     input.external_request_id
                 );
+                dedup_hit = Some(ex.id);
+                break;
             }
-        } else if store
-            .external_team_caller_for_request(input.thread_id, &request_uuid)?
-            .is_some()
-        {
-            bail!(
+            ensure!(
+                store
+                    .external_team_caller_for_request(input.thread_id, &cu)?
+                    .is_none(),
                 "External request `{}` was already settled and cannot be reused",
                 input.external_request_id
             );
+        }
+        if let Some(existing_id) = dedup_hit {
+            (existing_id, false)
         } else {
             // Carry external request_id on Caller only for `Request` turns; `Message` turns
             // never expect a DeliverResult reply (dedup still uses `request_uuid` above).
@@ -2470,7 +2534,7 @@ pub fn enqueue_external_turn(
                 ""
             };
             let (msg, _) = store.with_durable_commit(|store| {
-                store.enqueue_request(
+                store.enqueue_request_with(
                     input.thread_id,
                     framed,
                     Vec::new(),
@@ -2481,20 +2545,32 @@ pub fn enqueue_external_turn(
                         reply_req_id,
                     ),
                     Some(request_uuid),
+                    crate::queue::EnqueueFields {
+                        hosted_owner: hosted.and_then(|s| s.owner().map(str::to_owned)),
+                        ..Default::default()
+                    },
                 )
             })?;
+            if let Some(s) = hosted
+                && !hosted_may_proceed(&store, &msg.id, s)?
+            {
+                let _ = store.cancel_external_team_request_by_id(input.thread_id, &msg.id)?;
+                return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+            }
             (msg.id, true)
         }
     };
     if newly_enqueued {
         crate::queue::emit(core, input.thread_id)?;
-        crate::queue::advance(
-            core,
-            input.thread_id,
-            None,
-            crate::queue::Delivery::Queue,
-            epochs,
-        );
+        if hosted.is_none_or(|s| s.is_live()) {
+            crate::queue::advance(
+                core,
+                input.thread_id,
+                None,
+                crate::queue::Delivery::Queue,
+                epochs,
+            );
+        }
     }
     Ok(Ok(queued_id))
 }
@@ -2650,6 +2726,7 @@ pub trait TeamDirectory: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async { Ok(None) })
     }
+    fn invalidate_attestation(&self, _core: &Core, _ep: EndpointId) {}
     fn verify_attestation<'a>(
         &'a self,
         _: &'a Core,
@@ -2664,6 +2741,14 @@ pub trait TeamDirectory: Send + Sync + 'static {
         _op: DirectoryShareMutation,
     ) -> BoxFuture<'a, Result<Option<DirectoryMutationAck>>> {
         Box::pin(async { Ok(None) })
+    }
+    fn sync_share_mutation_for_owner<'a>(
+        &'a self,
+        core: &'a Core,
+        op: DirectoryShareMutation,
+        _expected_owner: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<DirectoryMutationAck>>> {
+        self.sync_share_mutation(core, op)
     }
     /// Atomically clears this host's remote presence and detaches/revokes its hosted shares on
     /// the coordinator (using `POST /hosts/me/clear` when supported, or per-share detach +
@@ -2878,8 +2963,20 @@ pub async fn apply_directory_reconciliation_for_owner(
     shares: &[DirectorySnapshotShare],
     revocations: &[DirectorySnapshotRevocation],
 ) -> Result<AppliedDirectorySnapshot> {
+    let session = CURRENT_HOSTED_SESSION.try_with(Arc::clone).ok();
     let (res, rev_turns) = {
         let (_g, mut st) = (rpcs::lock_share_mutations(), core.state.store.lock());
+        #[cfg(test)]
+        rpcs::test_hook("before_directory_snapshot_commit", &core.state.host);
+        if let Some(ref s) = session {
+            s.ensure_live()?;
+        }
+        let ok =
+            owner.is_none_or(|o| hosted_owner_check(core).is_none_or(|l| l.as_deref() == Some(o)));
+        ensure!(
+            ok,
+            "Hosted team sharing account changed during snapshot reconciliation"
+        );
         let mut db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
         if let Some(o) = owner
             && let Some(msg) = db.directory_owner_block_reason(Some(o))?
@@ -2912,7 +3009,8 @@ pub async fn apply_directory_reconciliation_for_owner(
         }
         for sid in &res.updated_share_ids {
             let cur = db.get_share(sid)?;
-            rev.extend(rpcs::cancel_reqs(&mut st, sid, cur.as_ref())?);
+            let ids = db.share_ids_with_aliases(sid)?;
+            rev.extend(rpcs::cancel_reqs_for_ids(&mut st, &ids, cur.as_ref())?);
         }
         (res, rev)
     };

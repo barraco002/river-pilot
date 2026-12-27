@@ -186,8 +186,8 @@ describe('Thread PRs side panel', () => {
       (await $('.thread-prs-unavailable').getText()).includes('1 unavailable right now'),
       'transient 503 mention should collapse quietly into unavailable footer',
     );
-    // Hero inspector auto-selects verified OPEN PR #418 (never the unavailable mention)
-    // and shows full diffstat counts alongside compact row diffstats.
+    // The inspector auto-selects verified OPEN PR #418 (never the unavailable mention)
+    // and shows its full diffstat counts.
     const initialInspector = await $('.thread-prs-inspector').getText();
     assert.ok(initialInspector.includes('Set WAL synchronous=NORMAL on store init'));
     assert.ok(initialInspector.includes('24 files'), initialInspector);
@@ -195,34 +195,16 @@ describe('Thread PRs side panel', () => {
     const diffstats = await browser.execute(() => ({
       inspAdd: document.querySelector('.thread-prs-inspector .pr-diffstat-add')?.textContent,
       inspDel: document.querySelector('.thread-prs-inspector .pr-diffstat-del')?.textContent,
-      row418Add: document.querySelector(
-        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/418"] .pr-diffstat-add',
-      )?.textContent,
-      row418Del: document.querySelector(
-        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/418"] .pr-diffstat-del',
-      )?.textContent,
-      row92Add: document.querySelector(
-        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/infra/pull/92"] .pr-diffstat-add',
-      )?.textContent,
-      row92HasDel: Boolean(
-        document.querySelector(
-          '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/infra/pull/92"] .pr-diffstat-del',
-        ),
+      rowStatuses: [...document.querySelectorAll('.thread-prs-row-wrap')].map(
+        (row) => row.querySelectorAll('.thread-prs-row-status').length,
       ),
-      row405HasDiff: Boolean(
-        document.querySelector(
-          '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/405"] .pr-diffstat',
-        ),
-      ),
+      rowDiffstats: document.querySelectorAll('.thread-prs-row-wrap .pr-diffstat').length,
     }));
-    assert.equal(diffstats.row418Add, '+1.5k');
-    assert.equal(diffstats.row418Del, '\u2212319');
     assert.ok(diffstats.inspAdd?.startsWith('+1') && diffstats.inspAdd.endsWith('482'));
-    assert.equal(diffstats.inspDel, '\u2212319');
-    assert.equal(diffstats.row92Add, '+84');
-    assert.equal(diffstats.row92HasDel, false);
-    assert.equal(diffstats.row405HasDiff, false);
-
+    assert.equal(diffstats.inspDel, '−319');
+    // A row says one thing about its PR; the counts are the inspector's.
+    assert.deepEqual(diffstats.rowStatuses, [1, 1, 1]);
+    assert.equal(diffstats.rowDiffstats, 0);
     // Strict ownership rule: mentioned PRs are NEVER attached to details.prs.
     const details = await invoke('workflow', { threadId: id, operation: 'details', input: {} });
     assert.equal((details.prs ?? []).length, 0);

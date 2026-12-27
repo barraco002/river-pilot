@@ -1283,6 +1283,54 @@ describe('a background failure', () => {
     expect(text()).toBe('Update failed');
   });
 
+  it('sees a check succeed even when the next check fails in the same render', async () => {
+    await publish(failed);
+    await click('Dismiss update failure');
+    await act(async () => {
+      for (const payload of [checking, current, checking, failed])
+        handlers.get('river-pilot-update')!({ payload });
+    });
+    await settle();
+    expect(text()).toBe('Update failed');
+  });
+
+  it('ends no dismissal on a clean status after a failed check, which no check sent', async () => {
+    // A channel switch publishes a clean idle status with no check behind it.
+    await publish(failed);
+    await click('Dismiss update failure');
+    await publish(checking);
+    await publish(failed);
+    await publish(current);
+    expect(localStorage.getItem(FAILURE_DISMISSED)).not.toBeNull();
+    await publish(failed);
+    expect(state()).toBe('none');
+  });
+
+  it('keeps a dismissal made after a pass whose next check was already running', async () => {
+    await publish(failed);
+    await act(async () => {
+      for (const payload of [checking, current, checking])
+        handlers.get('river-pilot-update')!({ payload });
+    });
+    await settle();
+    // The check under way keeps the failure on screen, and it is dismissed now.
+    expect(text()).toBe('Update failed');
+    await click('Dismiss update failure');
+    await publish(failed);
+    expect(state()).toBe('none');
+  });
+
+  it('keeps a dismissal when checks that each fail the same way arrive in one render', async () => {
+    await publish(failed);
+    await click('Dismiss update failure');
+    await act(async () => {
+      for (const payload of [checking, failed, checking, failed])
+        handlers.get('river-pilot-update')!({ payload });
+    });
+    await settle();
+    expect(state()).toBe('none');
+  });
+
   it('ends a dismissal when another failure comes, so the first shows again when it returns', async () => {
     await publish(failed);
     await click('Dismiss update failure');

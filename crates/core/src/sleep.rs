@@ -412,6 +412,7 @@ impl Store {
         clear_reminder: bool,
     ) -> Result<QueuedMessage> {
         let message = Message::Notice { notice };
+        let prev = crate::team_sharing::carried_hosted_prev_req(self, id)?;
         let caller = self
             .carried_external_team_caller(id)?
             .unwrap_or(Caller::User);
@@ -423,8 +424,10 @@ impl Store {
             } => Some(since.clone()),
             _ => None,
         };
-        let (queued, _) = self.enqueue_request_with(
+        let (queued, _) = crate::team_sharing::enqueue_hosted_followup(
+            self,
             id,
+            prev.as_deref(),
             prompt,
             Vec::new(),
             Vec::new(),
@@ -437,7 +440,8 @@ impl Store {
                 message: Some(message),
                 ..Default::default()
             },
-        )?;
+        )?
+        .context("External team request is no longer authorized")?;
         Ok(queued)
     }
 

@@ -7,10 +7,7 @@
   height: 100%;
   min-height: 0;
   min-width: 0;
-  padding: 0 14px 12px;
-  gap: 11px;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
   background: var(--canvas);
   color: var(--text);
   container-type: inline-size;
@@ -29,28 +26,63 @@
 }
 
 /* Edge-to-edge tinted preview band separating selected PR details from the PR list below. */
+/* With nothing to list, the pane is one padded column. */
+.thread-prs-pane:not(:has(> .thread-prs-browse)) {
+  gap: 12px;
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+}
+
+/*
+ * The selected PR keeps one height at the top and scrolls within it, and the
+ * list fills what is left below, so choosing another PR moves neither the
+ * card's edges nor the rows.
+ */
 .thread-prs-inspector {
   display: flex;
+  flex: none;
   flex-direction: column;
-  gap: 9px;
-  margin: 0 -14px 2px;
-  padding: 12px 14px 13px;
+  gap: 14px;
+  height: 44%;
+  min-height: 200px;
+  max-height: 60%;
+  padding: 16px;
   border: 0;
   border-bottom: 1px solid var(--border);
   border-radius: 0;
   background: var(--thread-prs-preview-band);
-  flex-shrink: 0;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
-.thread-prs-eyebrow {
+.thread-prs-browse {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--subtle);
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 12px 16px 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+/*
+ * Everything under the title starts where the title's own text does, past its
+ * mark: the status line, the cards and the notes share one left edge.
+ */
+:is(.thread-prs-inspector, .prs-detail) > :not(.thread-prs-insp-head) {
+  margin-left: 22px;
+}
+
+/* The title, its status and its branch read as one heading: closer than the cards are. */
+:is(.thread-prs-inspector, .prs-detail) > :is(.thread-prs-status-line, .thread-prs-branch-line) {
+  margin-top: -6px;
+}
+
+/* A flex child that scrolls must not squeeze its cards. */
+:is(.thread-prs-inspector, .prs-detail) > * {
+  flex-shrink: 0;
 }
 
 .thread-prs-eyebrow-meta {
@@ -71,7 +103,7 @@
   border: 1px solid var(--border);
   background: var(--canvas);
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   max-width: 160px;
   overflow: hidden;
@@ -88,10 +120,12 @@ button.thread-prs-other-thread:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 1.5px 8px;
+  padding: 2px 9px;
+  /* Every pill has the outlined ones' border, so none makes its line taller. */
+  border: 1px solid transparent;
   border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
@@ -150,7 +184,7 @@ button.thread-prs-other-thread:hover {
 
 .thread-prs-insp-title {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 600;
   line-height: 1.35;
   color: var(--text);
@@ -177,23 +211,38 @@ button.thread-prs-other-thread:hover {
 .thread-prs-branch-line {
   display: flex;
   align-items: center;
-  gap: 5px 10px;
+  gap: 5px 12px;
   flex-wrap: wrap;
+  /* The branch and the size of the change, as a terminal would print them. */
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--subtle);
-  margin-top: -3px;
 }
 
 .thread-prs-branch-ref {
+  font-family: var(--mono);
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
+/* The branch has the line's room, and is cut short only when the line runs out of it. */
+.thread-prs-branch-ref .copy-value {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.thread-prs-branch-ref .copy-value + span {
+  flex: none;
+}
+
 .thread-prs-branch-line .property {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
   font-family: var(--mono);
   margin-left: -3px;
 }
@@ -203,7 +252,7 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   gap: 4px;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
@@ -225,20 +274,14 @@ button.thread-prs-other-thread:hover {
 }
 
 .pr-diffstat-files {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 400;
   color: var(--subtle);
 }
 
 .thread-prs-insp-diffstat {
   margin-left: auto;
-  font-size: 11.5px;
-}
-
-.thread-prs-meta-sep {
-  color: var(--control);
-  font-size: 10px;
-  user-select: none;
+  font-size: 12px;
 }
 
 /* Unified Review + collapsible Checks card */
@@ -257,8 +300,8 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
-  font-size: 11.5px;
+  padding: 10px 12px;
+  font-size: 12px;
   min-width: 0;
 }
 
@@ -278,12 +321,12 @@ button.thread-prs-other-thread:hover {
   border-radius: 0;
   background: transparent;
   text-align: left;
-  padding: 7px 10px;
+  padding: 10px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .prs-gate-row-btn:hover {
@@ -309,7 +352,7 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   gap: 6px;
   flex: none;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--subtle);
 }
 
@@ -337,7 +380,7 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   padding: 0.5px 6px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
   background: var(--warning-bg);
   color: var(--warning);
@@ -350,8 +393,8 @@ button.thread-prs-other-thread:hover {
 }
 
 .prs-check-dot {
-  width: 6.5px;
-  height: 6.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex: none;
   background: var(--subtle);
@@ -372,11 +415,11 @@ button.thread-prs-other-thread:hover {
 .prs-checks-sublist {
   list-style: none;
   margin: 0;
-  padding: 5px 10px 7px;
+  padding: 6px 12px 10px;
   border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
 .prs-check-item {
@@ -384,7 +427,7 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .prs-check-item-name {
@@ -410,7 +453,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .prs-check-state {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
   flex: none;
 }
@@ -428,7 +471,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .prs-chevron {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--subtle);
 }
 
@@ -436,8 +479,8 @@ button.thread-prs-other-thread:hover {
 .thread-prs-desc {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
+  gap: 6px;
+  padding: 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--canvas);
@@ -494,7 +537,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-desc-body.markdown h2 {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.35;
   margin: 0.5em 0 0.25em;
   padding-bottom: 0;
@@ -531,7 +574,7 @@ button.thread-prs-other-thread:hover {
 
 .thread-prs-desc-body.markdown pre {
   padding: 8px 10px;
-  font-size: 11px;
+  font-size: 12px;
   max-width: 100%;
 }
 
@@ -556,7 +599,7 @@ button.thread-prs-other-thread:hover {
   border-radius: 4px;
   background: transparent;
   color: var(--accent);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
@@ -590,12 +633,12 @@ button.thread-prs-other-thread:hover {
   border: 0;
   border-radius: 0;
   background: transparent;
-  padding: 7px 10px;
+  padding: 10px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   text-align: left;
 }
 
@@ -633,7 +676,7 @@ button.thread-prs-other-thread:hover {
   display: inline-flex;
   align-items: center;
   flex: none;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--subtle);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -650,7 +693,7 @@ button.thread-prs-other-thread:hover {
   border-radius: 0;
   background: var(--surface);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -677,13 +720,13 @@ button.thread-prs-other-thread:hover {
   border: 0;
   border-radius: 0;
   background: transparent;
-  padding: 7px 10px;
+  padding: 10px 12px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
   text-align: left;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--muted);
 }
@@ -713,30 +756,67 @@ button.thread-prs-other-thread:hover {
 
 .prs-mentions-item-age {
   flex: none;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--subtle);
   white-space: nowrap;
   margin-top: 1px;
 }
 
-/* Actions row (uniform 26px height, padding-box clip on primary) */
+/* Actions row (uniform 28px height, padding-box clip on primary) */
+/* Beside the title: GitHub, and the rest behind … */
 .thread-prs-actions {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  margin: -3px -7px 0 auto;
+  padding-left: 8px;
+}
+
+.thread-prs-more-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.thread-prs-more-actions:hover,
+.thread-prs-more-actions[aria-expanded='true'] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.thread-prs-more-actions:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The status has the line under the title to itself, as a chip. */
+.thread-prs-status-line {
+  display: flex;
+  align-items: center;
+  gap: 4px 10px;
   flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .thread-prs-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   max-width: 100%;
   min-width: 0;
-  height: 26px;
-  padding: 0 9px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 7px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   border: 1px solid var(--border);
@@ -768,6 +848,11 @@ button.thread-prs-other-thread:hover {
   outline-offset: 1px;
 }
 
+.thread-prs-btn svg {
+  flex: none;
+  color: var(--muted);
+}
+
 .thread-prs-btn.primary {
   background-color: var(--accent);
   background-clip: padding-box;
@@ -775,24 +860,18 @@ button.thread-prs-other-thread:hover {
   border-color: transparent;
 }
 
+.thread-prs-btn.primary svg {
+  color: inherit;
+}
+
 .thread-prs-btn.primary:hover:not(:disabled) {
   background-color: var(--accent-hover);
 }
 
-.thread-prs-btn.detach {
-  margin-left: auto;
-  background: transparent;
-  color: var(--muted);
-}
-
-.thread-prs-btn.detach:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--text);
-}
-
+/* Detaching is the rare one: quiet, at the far end of the row. */
 .thread-prs-note {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
 }
 
@@ -811,7 +890,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-toolbar-status {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted);
 }
 
@@ -823,7 +902,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-checking {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--subtle);
   font-variant-numeric: tabular-nums;
 }
@@ -831,26 +910,26 @@ button.thread-prs-other-thread:hover {
 .thread-prs-segs {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
+  gap: 2px;
   flex-wrap: wrap;
 }
 
 .thread-prs-seg {
-  padding: 2.5px 8px;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: 12px;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
 
-.thread-prs-seg:hover {
+.thread-prs-seg:hover:not(.active) {
+  background: var(--hover);
   color: var(--text);
 }
 
@@ -859,18 +938,35 @@ button.thread-prs-other-thread:hover {
   color: var(--text);
 }
 
+.thread-prs-seg-count {
+  margin-left: 5px;
+  color: var(--subtle);
+}
+
+.thread-prs-seg.active .thread-prs-seg-count {
+  color: var(--muted);
+}
+
+/* A state with no pull requests stays in its place, dimmed. */
+.thread-prs-seg.empty:not(.active) {
+  opacity: 0.5;
+}
+
 .thread-prs-refresh {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
+  /* As the model picker's: quiet until pointed at. */
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
   color: var(--muted);
   flex: none;
+  /* Its glyph ends at the cards' right edge. */
+  margin-right: -7px;
 }
 
 .thread-prs-refresh:hover:not(:disabled) {
@@ -901,26 +997,21 @@ button.thread-prs-other-thread:hover {
   display: flex;
   align-items: center;
   gap: 6px;
+  /* Starts where the rows' own text does. */
   margin: 0 0 2px;
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--subtle);
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
 }
 
 .thread-prs-group-count {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 17px;
-  height: 15px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 500;
   letter-spacing: 0;
   text-transform: none;
   font-variant-numeric: tabular-nums;
@@ -930,8 +1021,8 @@ button.thread-prs-other-thread:hover {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-inline: -9px;
-  padding: 6.5px 8px;
+  /* Its edges are the cards' above it: the filter, the mentions, the description. */
+  padding: 6px 8px;
   border: 1px solid transparent;
   border-radius: 8px;
   min-width: 0;
@@ -942,8 +1033,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-row-wrap.selected {
-  background: var(--surface);
-  border-color: var(--border);
+  background: var(--selected);
 }
 
 .thread-prs-row-wrap.pending {
@@ -953,7 +1043,7 @@ button.thread-prs-other-thread:hover {
 .thread-prs-row {
   display: flex;
   flex: 1;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
   border-radius: 6px;
   cursor: pointer;
@@ -988,11 +1078,12 @@ button.thread-prs-other-thread:hover {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 12px;
 }
 
 .thread-prs-row-top {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -1001,7 +1092,7 @@ button.thread-prs-other-thread:hover {
 
 .thread-prs-repo {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   padding: 0 5px;
   border-radius: 4px;
   border: 1px solid var(--border);
@@ -1017,7 +1108,7 @@ button.thread-prs-other-thread:hover {
 
 .thread-prs-num {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted);
   flex: none;
@@ -1026,8 +1117,8 @@ button.thread-prs-other-thread:hover {
 .thread-prs-title {
   flex: 1 1 0;
   min-width: 0;
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 400;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1039,66 +1130,50 @@ button.thread-prs-other-thread:hover {
   font-weight: 400;
 }
 
-.thread-prs-row-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.thread-prs-meta-ok {
-  color: var(--success);
-}
-
-.thread-prs-meta-warn {
-  color: var(--warning);
-}
-
-.thread-prs-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.5px 6px;
+/* One chip for where the PR stands, at the row's right edge. */
+.thread-prs-row-status {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid transparent;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
-.thread-prs-pill.passed {
+.thread-prs-row-status.passed {
   background: var(--success-bg);
   color: var(--success);
 }
 
-.thread-prs-pill.pending {
+.thread-prs-row-status.pending {
   background: var(--warning-bg);
   color: var(--warning);
 }
 
-.thread-prs-pill.failed {
+.thread-prs-row-status.failed {
   background: var(--error-bg);
   color: var(--error);
 }
 
-.thread-prs-pill.queued {
+.thread-prs-row-status.queued {
   background: color-mix(in srgb, var(--unread) 14%, transparent);
   color: var(--unread);
 }
 
-.thread-prs-pill.merged {
+.thread-prs-row-status.merged {
   background: color-mix(in srgb, var(--pr-merged) 14%, transparent);
   color: var(--pr-merged);
 }
 
-.thread-prs-pill.closed {
+.thread-prs-row-status.closed {
   background: color-mix(in srgb, var(--pr-closed) 14%, transparent);
   color: var(--pr-closed);
 }
 
-.thread-prs-pill.draft,
-.thread-prs-pill.unknown {
-  background: var(--surface);
-  border: 1px solid var(--border);
+.thread-prs-row-status.draft,
+.thread-prs-row-status.unknown {
+  border-color: var(--border);
   color: var(--muted);
 }
 
@@ -1107,8 +1182,8 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   gap: 2px;
   flex: none;
-  opacity: 0.65;
-  transition: opacity 0.12s ease;
+  /* Out of sight until the row is pointed at, chosen or holds the keys; its room stays, so nothing shifts. */
+  opacity: 0;
 }
 
 .thread-prs-row-wrap:hover .thread-prs-row-acts,
@@ -1131,8 +1206,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-mini:hover {
-  background: var(--surface);
-  border-color: var(--border);
+  background: var(--hover);
   color: var(--text);
 }
 
@@ -1143,7 +1217,7 @@ button.thread-prs-other-thread:hover {
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .thread-prs-more:hover {
@@ -1191,7 +1265,7 @@ button.thread-prs-other-thread:hover {
   border-radius: 6px;
   background: var(--surface);
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
 }
 
@@ -1233,7 +1307,7 @@ button.thread-prs-other-thread:hover {
 
 .thread-prs-unavailable-age {
   color: var(--subtle);
-  font-size: 10.5px;
+  font-size: 11px;
   flex: none;
 }
 
@@ -1247,11 +1321,10 @@ button.thread-prs-other-thread:hover {
 
 /* Graceful adaptation when the workspace column is narrow. */
 @container thread-prs-pane (max-width: 280px) {
-  .thread-prs-pane {
-    padding: 0 10px 10px;
+  .thread-prs-browse {
+    padding: 8px 10px 10px;
   }
   .thread-prs-inspector {
-    margin: 0 -10px 2px;
     padding: 10px;
   }
   .thread-prs-desc,
@@ -1264,11 +1337,7 @@ button.thread-prs-other-thread:hover {
     white-space: normal;
     text-align: left;
   }
-  .thread-prs-btn.detach {
-    margin-left: 0;
-  }
   .thread-prs-row-wrap {
-    margin-inline: -6px;
     padding: 5px 5px;
   }
   .thread-prs-row-acts {

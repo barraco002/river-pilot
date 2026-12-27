@@ -1,7 +1,7 @@
 import { memo, useContext, useMemo, useState } from 'react';
 import { fileReference } from './fileReference';
 import { ThreadRepositories } from './githubRepositories';
-import { ThreadDirectory } from './hooks';
+import { externalFiles, Files, FileThread, ThreadDirectory } from './hooks';
 import { fileHost } from './hosts';
 import { useThreadReferences } from './threadReferences';
 import { Markdown } from './Markdown';
@@ -10,6 +10,8 @@ import { MessageMeta } from './MessageMeta';
 import { PrStatus } from './PrStatus';
 import {
   exchangeRow,
+  externalPeerId,
+  externalSenderName,
   peerExcerpt,
   peerLabel,
   peerText,
@@ -38,6 +40,27 @@ interface PeerProps {
   fork?(threadId: string, item: string): Promise<void>;
 }
 
+/** Renders a peer sender or recipient: River Pilot, a script, an external teammate, or a local thread reference. */
+export function PeerSender({ id }: { id: string }) {
+  if (id === RIVER_PILOT_SENDER) return <>River Pilot</>;
+  const script = scriptName(id);
+  if (script) return <>{script}</>;
+  const external = externalSenderName(id);
+  if (external) {
+    const peer = externalPeerId(id);
+    return (
+      <span
+        className="peer-external-sender"
+        data-external-peer={peer || undefined}
+        title={peer ? `External teammate: ${peer}` : 'External teammate'}
+      >
+        {external}
+      </span>
+    );
+  }
+  return <ThreadReference id={id} />;
+}
+
 /** A request from another thread, or this thread's reply to one. */
 export const PeerExchange = memo(function PeerExchange({
   item,
@@ -63,10 +86,7 @@ export const PeerMessage = memo(function PeerMessage({
   const dir = chatDir(useContext(ChatTextDirection));
 
   const prStatus = row.items.findLast((item) => item.peer?.prStatus)?.peer?.prStatus;
-  const senderLabel =
-    row.from === RIVER_PILOT_SENDER
-      ? 'River Pilot'
-      : (scriptName(row.from) ?? <ThreadReference id={row.from} />);
+  const senderLabel = <PeerSender id={row.from} />;
 
   if (isReply) {
     const offerReader =
@@ -224,11 +244,16 @@ function PeerText({
 }) {
   const own = useContext(ThreadRepositories);
   const directory = useContext(ThreadDirectory);
+  const isExternalWriter = row.exchange !== 'reply' && externalSenderName(row.from) !== undefined;
   const writer =
-    row.exchange !== 'reply' && row.from !== RIVER_PILOT_SENDER && !scriptName(row.from)
+    row.exchange !== 'reply' &&
+    row.from !== RIVER_PILOT_SENDER &&
+    !scriptName(row.from) &&
+    !isExternalWriter
       ? row.from
       : undefined;
   const theirs = useThreadReferences(writer);
+  const refs = writer || isExternalWriter ? theirs : own;
   const writerThread = writer ? directory.find((entry) => entry.id === writer) : undefined;
   const writerCwd = writerThread?.cwd
     ? workspacePath({ cwd: writerThread.cwd, remote: writerThread.remote })
@@ -258,17 +283,25 @@ function PeerText({
           );
         }
       : openDocument;
-  return (
+  const content = (
     <Markdown
       text={row.shown.text}
       at={row.shown.at}
       breaks={breaks}
-      cwd={writerCwd ?? cwd}
+      cwd={isExternalWriter ? undefined : (writerCwd ?? cwd)}
       host={writerHost}
       threadId={writer}
-      {...(writer ? theirs : own)}
+      {...refs}
       streaming={row.shown.state === 'running' || row.shown.state === 'pending'}
-      openDocument={openWriterDocument}
+      openDocument={isExternalWriter ? undefined : openWriterDocument}
     />
   );
+  if (isExternalWriter) {
+    return (
+      <Files value={externalFiles}>
+        <FileThread value={undefined}>{content}</FileThread>
+      </Files>
+    );
+  }
+  return content;
 }

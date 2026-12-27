@@ -84,7 +84,7 @@ fn resolve_external_route_inner(
 }
 fn pick(c: &Core, who: &str, kind: &str, id: &str, send: bool) -> Result<Option<(Route, ExtT)>> {
     let loc_t = kind == "thread" && c.state.reader.lock().find_thread(id)?.is_some();
-    if who.is_empty() || !tool::tool_available(c) || loc_t {
+    if who.is_empty() || !tool::sharing_runtime_available(c) || loc_t {
         return Ok(None);
     }
     let Some(r) = resolve_external_route_inner(&c.state.root, Some(&c.state.host), kind, id)?

@@ -504,10 +504,11 @@ describe('ThreadPrsPane description integration', () => {
     const gate = inspector.querySelector('.prs-gate-card')!;
     const desc = inspector.querySelector('.thread-prs-desc')!;
     const actions = inspector.querySelector('.thread-prs-actions')!;
-    // Description sits under title + Review/Checks card, ahead of Actions.
+    // Actions sit beside the title, where they stay put; the Review/Checks card and then the
+    // Description follow.
+    expect(head.contains(actions)).toBe(true);
     expect(head.compareDocumentPosition(gate) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(gate.compareDocumentPosition(desc) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(desc.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     // Expand PR #10
     const body10 = inspector.querySelector('.thread-prs-desc-body')!;

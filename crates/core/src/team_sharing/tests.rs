@@ -38,7 +38,7 @@ use crate::{
         LOCAL_ONLY_FLAG, RecipientKind, RemoteRequestRoute, RemoteRoute, SharePermission,
         ShareTargetKind, TeamDirectory, TeamReplyOutboxEntry, TeamSharingConfig, TeamSharingDb,
         UpsertShareInput, blocking_move_state, clear_blocking_move_state, db_path, directories,
-        filter_shareable_warp_threads, is_local_only, on_clear_local_history, on_thread_purged,
+        filter_shareable_warp_threads, is_local_only, on_clear_local_history,
         preflight_share_thread, reconcile_host_identity,
     },
 };
@@ -345,7 +345,9 @@ async fn sidecar_db_crud_constraints_monotonic_versions_and_lifecycle_hooks() ->
     drop(db);
 
     // Thread purge revokes thread share and cleans request routes.
-    on_thread_purged(root.path(), "thread-2")?;
+    if let Some(mut db) = TeamSharingDb::open_if_exists(root.path())? {
+        db.purge_thread("thread-2")?;
+    }
     {
         let db = TeamSharingDb::open_if_exists(root.path())?.unwrap();
         assert!(db.get_share(&s2.id)?.is_none());

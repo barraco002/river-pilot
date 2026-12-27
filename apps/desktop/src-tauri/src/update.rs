@@ -1251,7 +1251,11 @@ async fn stage(
                 Phase::Downloading
             }
             Event::Staging => Phase::Staging,
-            Event::Ready { .. } | Event::Current { .. } | Event::Behind { .. } => Phase::Idle,
+            // The check settles once the installer has exited: it reports
+            // these before it clears the failure the last check left, so a
+            // status published now would say the check settled with that
+            // failure, and the window would count the check as failed.
+            Event::Ready { .. } | Event::Current { .. } | Event::Behind { .. } => continue,
             // The check stays where it was until `check` records the
             // failure with it, so the window never sees a settled status
             // without the error in between.

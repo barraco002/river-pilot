@@ -104,6 +104,9 @@ export function VideoPreview({
       if (/^data:video\//i.test(src)) return { url: src, generation };
       throw new Error(`Unsupported video source: ${src}`);
     }
+    if (files.allowMedia === false) {
+      throw new Error('External teammate messages cannot read local media');
+    }
     const home = reference.path.startsWith('~/') || reference.path.startsWith('~\\');
     if (!cwd && !isLocalAbsolutePath(reference.path) && !home) {
       throw new Error(`No workspace is available to resolve ${reference.path}`);
@@ -114,7 +117,7 @@ export function VideoPreview({
       host,
     });
     return { url, generation };
-  }, [src, cwd, host]);
+  }, [src, cwd, host, files.allowMedia]);
 
   const streamRead = usePeerRead(host, loadStream);
   const retryAfterStream = useRef(false);
@@ -163,9 +166,10 @@ export function VideoPreview({
     nudgeFirstFrame(video);
   };
 
-  const canOpenExternally = files.local && host === null && path !== undefined;
+  const mediaAllowed = files.allowMedia !== false;
+  const canOpenExternally = mediaAllowed && files.local && host === null && path !== undefined;
   const actions = (anchor: HTMLElement | null): MenuAction[] => {
-    if (!path) return [];
+    if (!path || !mediaAllowed) return [];
     const displayName = file ?? 'video.mp4';
     const items: MenuAction[] = [];
     if (canOpenExternally) {
@@ -189,7 +193,7 @@ export function VideoPreview({
   };
 
   const openContextMenu = (event: MouseEvent<HTMLElement>) => {
-    if (!path) return;
+    if (!path || !mediaAllowed) return;
     event.preventDefault();
     setMenu(atPointer(event, event.currentTarget));
   };

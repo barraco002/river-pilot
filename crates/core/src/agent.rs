@@ -36,6 +36,7 @@ use crate::{
         ApprovalRule, Attachment, FailedOn, Item, ItemKind, ItemState, Placement, Request,
         RuntimeEvent, Skill, Status, Thread,
     },
+    team_sharing::{HostedSession, carried_hosted_prev_req, resolve_hosted_session_for_turn},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +78,7 @@ pub(crate) struct TurnShape {
     /// no personal memory, no provider-hosted `web_search`). Flipping between
     /// owner and external turns always restarts the session cleanly.
     external_team: bool,
+    hosted_session: Option<Arc<HostedSession>>,
 }
 
 impl TurnShape {
@@ -105,6 +107,7 @@ impl TurnShape {
             sampling_steer: config.steering.sampling_steer(model),
             compaction_max_tokens: compaction_max_tokens(thread, &config.compaction),
             external_team: false,
+            hosted_session: None,
         }
     }
 
@@ -422,6 +425,11 @@ fn reusable(
     let (handle, started) = handles.get(thread_id)?;
     (handle.is_alive()
         && started.external_team == shape.external_team
+        && started.hosted_session == shape.hosted_session
+        && started
+            .hosted_session
+            .as_deref()
+            .is_none_or(HostedSession::is_live)
         && (handle.is_busy() || started == shape))
         .then(|| handle.clone())
 }
@@ -659,6 +667,31 @@ impl Agent {
     }
 }
 
+/// Returned when an external team turn is refused after admission because its hosted session ended.
+#[derive(Debug)]
+pub(crate) struct ExternalTurnRefused;
+impl std::fmt::Display for ExternalTurnRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("External team turn refused after session ended")
+    }
+}
+impl std::error::Error for ExternalTurnRefused {}
+
+fn refuse_external_turn(
+    store: &mut crate::store::Store,
+    thread_id: &str,
+    request_id: Option<&str>,
+) -> Result<anyhow::Error> {
+    let active = store.active_external_team_requests(thread_id)?;
+    for rid in request_id
+        .into_iter()
+        .chain(active.iter().map(|m| m.id.as_str()))
+    {
+        let _ = store.cancel_external_team_request_by_id(thread_id, rid)?;
+    }
+    Ok(ExternalTurnRefused.into())
+}
+
 impl Agent {
     /// Hands a claimed queued message to the thread's session. The queued row
     /// stays `sending` until the loop records the message; if the session
@@ -680,6 +713,21 @@ impl Agent {
             return Ok(false);
         };
         let _admitted = Admitted(self, &thread.id);
+        #[cfg(test)]
+        crate::team_sharing::rpcs::test_hook("after_session_for", &thread.id);
+        if is_external
+            && self
+                .handles
+                .lock()
+                .get(&thread.id)
+                .is_some_and(|(_, s)| s.hosted_session.as_deref().is_some_and(|hs| !hs.is_live()))
+        {
+            return Err(refuse_external_turn(
+                &mut core.state.store.lock(),
+                &thread.id,
+                Some(&turn.id),
+            )?);
+        }
         let sent = handle.try_send(Input::User {
             id: Some(turn.id),
             text: turn.prompt,
@@ -740,15 +788,31 @@ impl Agent {
         epoch: Option<u64>,
         request_id: Option<&str>,
     ) -> Result<Option<(Handle, bool)>> {
-        let external_team = {
-            let store = core.state.store.lock();
-            store.require_lease(&store.thread(&thread.id)?)?;
-            match request_id {
-                Some(rid) => store
-                    .external_team_caller_for_request(&thread.id, rid)?
-                    .is_some(),
-                None => store.is_running_external_team_turn(&thread.id)?,
+        let (external_team, hosted_session) = {
+            let mut store = core.state.store.lock();
+            let cur = store.thread(&thread.id)?;
+            store.require_lease(&cur)?;
+            let ext = match request_id {
+                Some(rid) => store.external_team_caller_for_request(&thread.id, rid)?,
+                None if store.is_running_external_team_turn(&thread.id)? => {
+                    carried_hosted_prev_req(&store, &thread.id)?.and_then(|r| {
+                        store
+                            .external_team_caller_for_request(&thread.id, &r)
+                            .ok()
+                            .flatten()
+                    })
+                }
+                None => None,
+            };
+            let hosted = match ext.as_ref() {
+                Some(m) if m.outcome.as_deref() == Some("canceled") => Err(()),
+                Some(m) if m.caller.email.is_some() || m.caller.verified_org => {
+                    resolve_hosted_session_for_turn(core, &store, m)
+                }
+                _ => Ok(None),
             }
+            .or_else(|()| Err(refuse_external_turn(&mut store, &thread.id, request_id)?))?;
+            (ext.is_some(), hosted)
         };
         let config = core.state.config.lock().clone();
         let memory = if thread.published.is_some() || external_team {
@@ -764,7 +828,7 @@ impl Agent {
         };
         let shape = TurnShape::of(thread, &config).with_catalog(&config, &core.state.catalog);
         let account_search = crate::account_search::offered(core, &shape.model);
-        let shape = shape
+        let mut shape = shape
             .with_search(search_offer(
                 &config.web_search_mode,
                 core.state.web_search.configured(),
@@ -772,6 +836,7 @@ impl Agent {
             ))
             .with_memory(memory)
             .with_external_team(external_team);
+        shape.hosted_session = hosted_session;
         let gate = self.start_gate(&thread.id);
         let _starting = gate.lock();
         let replaced_external = {
@@ -848,6 +913,18 @@ impl Agent {
         });
         if self.shutting_down() {
             bail!("River Pilot is shutting down; the next launch resumes this thread");
+        }
+        if shape
+            .hosted_session
+            .as_deref()
+            .is_some_and(|s| !s.is_live())
+        {
+            drop(handles);
+            return Err(refuse_external_turn(
+                &mut core.state.store.lock(),
+                &thread.id,
+                request_id,
+            )?);
         }
         let handle = self.start(core, thread, current, &config, &shape, stored)?;
         let is_external = shape.external_team;
@@ -1339,6 +1416,13 @@ impl Agent {
         let handle = match self.session(core, &thread, Some(epoch)) {
             Ok(Some(handle)) => handle,
             Ok(None) => return Ok(Started::Done),
+            Err(ref error) if error.is::<ExternalTurnRefused>() => {
+                let updated = core.state.store.lock().thread(id).ok();
+                if let Some(updated) = updated {
+                    let _ = crate::warps::emit_thread(core, &updated);
+                }
+                return Ok(Started::Done);
+            }
             Err(error) => {
                 #[cfg(test)]
                 BEFORE_WAKE_SETTLES.with(|hook| {
@@ -1833,6 +1917,7 @@ impl Agent {
             session: std::sync::OnceLock::new(),
             published,
             external_team,
+            hosted_session: shape.hosted_session.clone(),
             external_cwd,
             session_profile,
             warp_styling: config.warp_styling,
@@ -1858,7 +1943,7 @@ impl Agent {
         );
         let _ = host.session.set(handle.session());
         drop(entered);
-        runtime.spawn(forward_with(
+        let fwd = forward_with(
             core.clone(),
             thread.id.clone(),
             handle.session(),
@@ -1867,7 +1952,8 @@ impl Agent {
             trigger,
             events_rx,
             external_team,
-        ));
+        );
+        runtime.spawn(EXTERNAL_SCOPE.scope((external_team, shape.hosted_session.clone()), fwd));
         Ok(handle)
     }
 
@@ -3433,6 +3519,7 @@ pub(crate) struct RiverPilotHost {
     /// scratchpad, or personal memory, confines all file ops inside
     /// `external_cwd`, and sanitizes every history reload.
     external_team: bool,
+    pub(crate) hosted_session: Option<Arc<HostedSession>>,
     /// Pinned workspace root directory used by external-team sessions.
     external_cwd: Option<PathBuf>,
     /// Optional per-session profile registered by an extension module.
@@ -3463,11 +3550,31 @@ impl RiverPilotHost {
         self.session.get().copied()
     }
 
+    fn hosted_session_refusal(&self) -> Option<String> {
+        self.hosted_session
+            .as_deref()
+            .filter(|s| !s.is_live())
+            .map(|_| "External team session revoked after hosted session ended".into())
+    }
+
+    fn scope_external<'a, T: 'a>(
+        &self,
+        fut: impl std::future::Future<Output = T> + Send + 'a,
+    ) -> BoxFuture<'a, T> {
+        Box::pin(EXTERNAL_SCOPE.scope((self.external_team, self.hosted_session.clone()), fut))
+    }
+
+    fn pre_unavailable(&self, name: &str) -> Option<String> {
+        self.hosted_session_refusal()
+            .or_else(|| tool_unavailable_reason(&self.core, name))
+    }
+
     fn is_fenced(&self) -> bool {
         self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch
             || self
                 .session_id()
                 .is_some_and(|s| self.core.state.agent.is_session_fenced(&self.thread_id, s))
+            || self.hosted_session_refusal().is_some()
     }
 }
 
@@ -3482,6 +3589,7 @@ impl RiverPilotHost {
             session: std::sync::OnceLock::new(),
             published: false,
             external_team: true,
+            hosted_session: None,
             external_cwd: Some(cwd),
             session_profile: None,
             warp_styling: false,
@@ -3806,7 +3914,7 @@ impl Host for RiverPilotHost {
             {
                 let owner = crate::workflow::ToolOwner::of(&self.core, &self.thread_id);
                 let session = self.session_id();
-                return Box::pin(crate::workflow::TOOL_OWNER.scope(
+                return self.scope_external(crate::workflow::TOOL_OWNER.scope(
                     owner,
                     SESSION.scope((self.thread_id.clone(), self.epoch, session), async move {
                         if self.is_fenced() {
@@ -3850,7 +3958,7 @@ impl Host for RiverPilotHost {
             .is_some_and(|profile| profile.allowed_builtin_tools.is_some());
         let owner = crate::workflow::ToolOwner::of(&self.core, &self.thread_id);
         let session = self.session_id();
-        Box::pin(crate::workflow::TOOL_OWNER.scope(
+        self.scope_external(crate::workflow::TOOL_OWNER.scope(
             owner,
             SESSION.scope((self.thread_id.clone(), self.epoch, session), async move {
                 if self.is_fenced() {
@@ -3913,8 +4021,9 @@ impl Host for RiverPilotHost {
 
     fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {
         let session = self.session_id();
-        Box::pin(
-            SESSION.scope((self.thread_id.clone(), self.epoch, session), async move {
+        self.scope_external(SESSION.scope(
+            (self.thread_id.clone(), self.epoch, session),
+            async move {
                 let Some(agent) = self.agent.upgrade() else {
                     return false;
                 };
@@ -3924,8 +4033,8 @@ impl Host for RiverPilotHost {
                 agent
                     .tool_approval(&self.core, &self.thread_id, request)
                     .await
-            }),
-        )
+            },
+        ))
     }
 
     fn refusal<'a>(&'a self, name: &'a str, arguments: &'a Value) -> BoxFuture<'a, Option<String>> {
@@ -3939,23 +4048,22 @@ impl Host for RiverPilotHost {
     }
 
     fn tool_unavailable(&self, name: &str) -> Option<String> {
-        if let Some(reason) = tool_unavailable_reason(&self.core, name) {
-            return Some(reason);
-        }
-        external_team_tool_gate_for_session(
-            &self.core,
-            &self.thread_id,
-            name,
-            self.external_team,
-            self.external_cwd.as_deref(),
-        )
+        self.pre_unavailable(name).or_else(|| {
+            external_team_tool_gate_for_session(
+                &self.core,
+                &self.thread_id,
+                name,
+                self.external_team,
+                self.external_cwd.as_deref(),
+            )
+        })
     }
 
     fn tool_unavailable_async<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<String>> {
         let name = name.to_owned();
         Box::pin(async move {
-            if let Some(reason) = tool_unavailable_reason(&self.core, &name) {
-                return Some(reason);
+            if let Some(r) = self.pre_unavailable(&name) {
+                return Some(r);
             }
             external_team_tool_gate_for_session_async(
                 &self.core,
@@ -3965,6 +4073,7 @@ impl Host for RiverPilotHost {
                 self.external_cwd.as_deref(),
             )
             .await
+            .or_else(|| self.hosted_session_refusal())
         })
     }
 }
@@ -4317,6 +4426,28 @@ pub(crate) struct Attempt {
 /// epoch, nothing it sends writes to the store (`record_event`, and the
 /// epoch checks under the store lock in `forward_events`). Then
 /// `finish_session` cleans up outside the scope.
+fn external_session_blocked(core: &Core, store: &mut crate::store::Store, tid: &str) -> bool {
+    let Ok((true, hs)) = EXTERNAL_SCOPE.try_with(Clone::clone) else {
+        return false;
+    };
+    if hs.as_deref().is_some_and(|s| !s.is_live())
+        || !store.is_running_external_team_turn(tid).unwrap_or(false)
+    {
+        return true;
+    }
+    let cfg = core.state.config.lock().team_sharing;
+    let owner = crate::team_sharing::hosted_owner_check(core);
+    !crate::team_sharing::authorize_external_team_turn_for_owner(
+        &core.state.root,
+        &cfg,
+        store,
+        tid,
+        None,
+        owner.as_ref().map(Option::as_deref),
+    )
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 pub(crate) async fn forward(
     core: Core,
@@ -4474,6 +4605,8 @@ async fn forward_events(
                     let mut store = core.state.store.lock();
                     if core.state.agent.kill_epoch(&thread_id) != epoch
                         || core.state.agent.is_session_fenced(&thread_id, session)
+                        || (external_team
+                            && external_session_blocked(&core, &mut store, &thread_id))
                     {
                         None
                     } else {
@@ -4774,6 +4907,8 @@ async fn forward_events(
                     let mut store = core.state.store.lock();
                     if core.state.agent.kill_epoch(&thread_id) != epoch
                         || core.state.agent.is_session_fenced(&thread_id, session)
+                        || (external_team
+                            && external_session_blocked(&core, &mut store, &thread_id))
                     {
                         continue;
                     }
@@ -4836,6 +4971,8 @@ async fn forward_events(
                     let mut store = core.state.store.lock();
                     if core.state.agent.kill_epoch(&thread_id) != epoch
                         || core.state.agent.is_session_fenced(&thread_id, session)
+                        || (external_team
+                            && external_session_blocked(&core, &mut store, &thread_id))
                     {
                         return Ok(());
                     }
@@ -6455,7 +6592,9 @@ pub(crate) fn emit_locked(
 tokio::task_local! {
     /// The thread, kill epoch, and optional session ID of the session whose
     /// work is running: its event forwarder and its host's tool calls and approvals.
-    static SESSION: (String, u64, Option<u64>);
+    pub(crate) static SESSION: (String, u64, Option<u64>);
+    /// External-team session scope `(external_team, Option<Arc<HostedSession>>)` for `record_locked`.
+    pub(crate) static EXTERNAL_SCOPE: (bool, Option<Arc<HostedSession>>);
     /// True while running a local user `Request::Workflow` extension tool
     /// outside an agent turn (`session::handle_in_with_session_policy`).
     static EXTERNAL_WORKFLOW: bool;
@@ -6480,7 +6619,7 @@ pub(crate) async fn with_session_for_test<F: std::future::Future>(
 /// already made: the epoch is read under the store lock, and a kill moves
 /// it under that lock as it saves its own status, so none lands after the
 /// kill.
-fn record_event(
+pub(crate) fn record_event(
     core: &Core,
     mut store: crate::store_lock::StoreGuard<'_>,
     thread_id: &str,
@@ -6557,6 +6696,20 @@ fn record_locked(
     {
         debug!(thread_id, "dropping a killed session's event");
         return Ok(None);
+    }
+    if fenced
+        && !matches!(event, RuntimeEvent::Call { .. })
+        && SESSION
+            .try_with(|(t, _, _)| t == thread_id)
+            .unwrap_or(false)
+        && external_session_blocked(core, store, thread_id)
+    {
+        if matches!(&event, RuntimeEvent::Status { status, .. } if !status.busy()) {
+            let _ = refuse_external_turn(store, thread_id, None)?;
+        } else {
+            debug!(thread_id, "dropping unauthorized external team event");
+            return Ok(None);
+        }
     }
     if matches!(event, RuntimeEvent::Status { .. }) && !when(store.thread(thread_id)?.status) {
         return Ok(None);
@@ -7340,6 +7493,7 @@ pub(crate) fn test_river_pilot_host(core: &Core, thread: &Thread) -> Arc<dyn Hos
         session: std::sync::OnceLock::new(),
         published,
         external_team: false,
+        hosted_session: None,
         external_cwd: None,
         session_profile: crate::modules::session_profile(core, thread),
         warp_styling: config.warp_styling,
@@ -7571,6 +7725,7 @@ mod external_team_isolation_tests {
             session: std::sync::OnceLock::new(),
             published: false,
             external_team: true,
+            hosted_session: None,
             external_cwd: Some(validated_repo_dir.clone()),
             session_profile: None,
             warp_styling: false,
@@ -8825,6 +8980,7 @@ mod external_team_isolation_tests {
                 session,
                 published: false,
                 external_team: false,
+                hosted_session: None,
                 external_cwd: None,
                 session_profile: None,
                 warp_styling: false,
@@ -8963,6 +9119,7 @@ mod external_team_isolation_tests {
                 session,
                 published: false,
                 external_team: false,
+                hosted_session: None,
                 external_cwd: None,
                 session_profile: None,
                 warp_styling: false,
@@ -9286,6 +9443,7 @@ mod external_team_isolation_tests {
                 session,
                 published: false,
                 external_team: false,
+                hosted_session: None,
                 external_cwd: None,
                 session_profile: None,
                 warp_styling: false,

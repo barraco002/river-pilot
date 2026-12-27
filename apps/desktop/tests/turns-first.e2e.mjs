@@ -91,9 +91,11 @@ describe('a thread opens from its turns with no item read', () => {
         'the turns are the transcript: nothing waits on the items',
       );
       await $('.collapsed-updates > summary').click();
-      assert.ok(
-        await shown('.collapsed-updates[open] [role="status"]', 'Loading events'),
-        "the turn's work waits on the held data lane",
+      // A details element opens on its toggle event, which comes in a task after
+      // the click; the work's line paints in the render after that.
+      await browser.waitUntil(
+        () => shown('.collapsed-updates[open] [role="status"]', 'Loading events'),
+        { timeoutMsg: "the turn's work waits on the held data lane" },
       );
       assert.equal(
         await shown('p[role="status"]', 'Loading messages'),

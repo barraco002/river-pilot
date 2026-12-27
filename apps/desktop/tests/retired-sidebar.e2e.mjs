@@ -80,7 +80,21 @@ describe('Retired sidebar', () => {
     }
     const activeWarp = () =>
       $(`.thread-list[data-placement="active"] .warp[data-warp="${threads[0].warp}"]`);
-    await $(`[data-thread="${ids[3]}"]`).waitForDisplayed();
+    // The window hears of the placements through its rows, in its own time: each
+    // row is waited for in the list its placement puts it in, not found where it
+    // still was, among the active ones. The oldest retired one waits under its
+    // month, which only the last emitted date puts it in.
+    const older = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' }).format(
+      dates[2],
+    );
+    for (const selector of [
+      `.thread-list[data-placement="retired"] [data-thread="${ids[1]}"]`,
+      `.thread-list[data-placement="retired"] [data-thread="${ids[2]}"]`,
+      `section[aria-label="${older}"] .thread-list[data-placement="retired"] [data-thread="${ids[3]}"]`,
+      `.thread-list[data-placement="backlog"] [data-thread="${ids[4]}"]`,
+      `.thread-list[data-placement="backlog"] [data-thread="${ids[5]}"]`,
+    ])
+      await $(selector).waitForDisplayed();
     const layout = await browser.execute((ids) => {
       const lists = [...document.querySelectorAll('.thread-list:not([data-placement="active"])')];
       const rows = lists.flatMap((list) => [...list.querySelectorAll('.thread-row')]);
@@ -209,7 +223,13 @@ describe('Retired sidebar', () => {
       new Date(2019, 0, 1),
     );
     const section = () => $(`section[aria-label="${label}"]`);
-    await section().waitForExist();
+    // Every emitted row is in before the section is counted: they reach the
+    // window one frame at a time.
+    const remaining = $(`section[aria-label="${label}"] button.retired-more .count`);
+    await browser.waitUntil(
+      async () => (await remaining.isExisting()) && (await remaining.getText()) === '13',
+      { timeoutMsg: 'the section never held all 23 older threads' },
+    );
     assert.equal((await section().$$('.thread-row')).length, 10);
     await section().$('button.retired-more').click();
     assert.equal((await section().$$('.thread-row')).length, 20);

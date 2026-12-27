@@ -29,7 +29,7 @@ interface Failure {
   error: string;
 }
 
-function backgroundFailure(status: UpdateStatus | null): Failure | null {
+export function backgroundFailure(status: UpdateStatus | null): Failure | null {
   if (!status?.error || !status.failed || status.failed === 'restart' || status.development)
     return null;
   return {
@@ -49,30 +49,37 @@ function backgroundFailure(status: UpdateStatus | null): Failure | null {
  * stays offline is not told again on every check. A relaunched window's
  * first status, before any check ran, says nothing about the network, so it
  * ends no dismissal. A check under way keeps the last result on screen
- * rather than blinking it away.
+ * rather than blinking it away. `checksPassed` counts the checks the window
+ * saw end without a failure, counted per status as it arrives: one that
+ * passed ends the dismissal even when the next check's failure lands in
+ * the same render.
  */
-export function useBackgroundFailure(status: UpdateStatus | null, checksEnded: number) {
+export function useBackgroundFailure(status: UpdateStatus | null, checksPassed: number) {
   const failure = backgroundFailure(status);
   const [dismissed, setDismissed] = useState(readDismissed);
   /** The last settled failure, which a check under way leaves on screen. */
   const [last, setLast] = useState(failure);
-  /** The checks seen to end that this has taken into account. */
-  const [seen, setSeen] = useState(checksEnded);
+  /** The checks seen to pass that this has taken into account. */
+  const [seen, setSeen] = useState(checksPassed);
   if (status && !hostRunning(status)) {
     if (last?.key !== failure?.key) setLast(failure);
     // Another failure ends the dismissal of the one before, so that one,
     // should it come back, shows again.
     if (failure && dismissed !== null && failure.key !== dismissed) setDismissed(null);
-    if (seen !== checksEnded) {
-      setSeen(checksEnded);
-      if (!failure && dismissed !== null) setDismissed(null);
+    if (seen !== checksPassed) {
+      setSeen(checksPassed);
+      if (dismissed !== null) setDismissed(null);
     }
   }
   useEffect(() => writeDismissed(dismissed), [dismissed]);
   return {
     shown: last && last.key !== dismissed ? last : null,
     dismiss: () => {
-      if (last) setDismissed(last.key);
+      if (!last) return;
+      setDismissed(last.key);
+      // A pass that came before the dismissal, during a check that is still
+      // running, does not end it.
+      setSeen(checksPassed);
     },
   };
 }

@@ -277,6 +277,7 @@ impl Store {
             typed: false,
             joined: false,
             external_team_caller: None,
+            hosted_owner: None,
         };
         let warp_name = if let Some(warp) = &new_warp {
             Some(warp.name.clone())

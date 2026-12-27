@@ -512,9 +512,16 @@ impl ReadEnv<'_> {
 /// (`store_lock::Readers`) and read-only SQLite sidecar connections, with a
 /// post-snapshot committed re-check before returning any bytes.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ExternalTeamAuthContext;
+pub struct ExternalTeamAuthContext<'a> {
+    hosted: Option<&'a super::HostedSession>,
+}
 
-impl ExternalTeamAuthContext {
+impl<'a> ExternalTeamAuthContext<'a> {
+    pub(crate) fn hosted(session: &'a super::HostedSession) -> Self {
+        Self {
+            hosted: Some(session),
+        }
+    }
     fn open_read_pair(core: &Core) -> Result<AuthOutcome<(TeamSharingConfig, TeamSharingDb)>> {
         let config = core.state.config.lock().team_sharing;
         if config.iroh_enabled == Some(false) {
@@ -527,6 +534,7 @@ impl ExternalTeamAuthContext {
     }
 
     fn run_verified_read<T, Out>(
+        &self,
         core: &Core,
         caller: &ExternalCallerIdentity,
         share_id: &str,
@@ -534,6 +542,9 @@ impl ExternalTeamAuthContext {
         read_fn: impl FnOnce(&ReadEnv<'_>) -> Result<AuthOutcome<T>>,
         verify_fn: impl FnOnce(&ReadEnv<'_>, T) -> Result<AuthOutcome<Out>>,
     ) -> Result<AuthOutcome<Out>> {
+        if self.hosted.is_some_and(|s| !s.is_live()) {
+            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+        }
         let (cfg, db) = match Self::open_read_pair(core)? {
             Ok(pair) => pair,
             Err(r) => return Ok(Err(r)),
@@ -567,6 +578,9 @@ impl ExternalTeamAuthContext {
             (ver, val)
         };
         // Snapshot closed: re-check live committed state in both DBs before emitting bytes.
+        if self.hosted.is_some_and(|s| !s.is_live()) {
+            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+        }
         let (fresh_cfg, fresh_db) = match Self::open_read_pair(core)? {
             Ok(pair) => pair,
             Err(r) => return Ok(Err(r)),
@@ -591,7 +605,7 @@ impl ExternalTeamAuthContext {
         core: &Core,
         q: ExternalReadThreadQuery<'_>,
     ) -> Result<AuthOutcome<ExternalReadThreadResponse>> {
-        Self::run_verified_read(
+        self.run_verified_read(
             core,
             q.caller,
             q.share_id,
@@ -657,7 +671,7 @@ impl ExternalTeamAuthContext {
         share_id: &str,
         min_ver: Option<i64>,
     ) -> Result<AuthOutcome<ExternalWarpThreads>> {
-        Self::run_verified_read(
+        self.run_verified_read(
             core,
             caller,
             share_id,
@@ -723,7 +737,7 @@ impl ExternalTeamAuthContext {
         if brief_id.is_empty() {
             return Ok(Ok(None));
         }
-        Self::run_verified_read(
+        self.run_verified_read(
             core,
             caller,
             share_id,
@@ -792,6 +806,9 @@ impl ExternalTeamAuthContext {
         core: &Core,
         caller: &ExternalCallerIdentity,
     ) -> Result<AuthOutcome<ExternalGrantsList>> {
+        if self.hosted.is_some_and(|s| !s.is_live()) {
+            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+        }
         let (_, db) = match Self::open_read_pair(core)? {
             Ok(pair) => pair,
             Err(AuthDenyReason::ShareNotFound) => {
@@ -818,6 +835,9 @@ impl ExternalTeamAuthContext {
             (ver, ids)
         };
         // Post-snapshot committed re-check on both DBs and live config.
+        if self.hosted.is_some_and(|s| !s.is_live()) {
+            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+        }
         let (fresh_cfg, fresh_db) = match Self::open_read_pair(core)? {
             Ok(pair) => pair,
             Err(AuthDenyReason::ShareNotFound) => {

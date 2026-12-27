@@ -43,9 +43,6 @@
     .prs-group > h2 > span,
     .prs-number,
     .prs-checked,
-    .prs-detail time,
-    .prs-branch,
-    .prs-checks .prs-link,
     .work-range-label,
     .work-entry time,
     .work-pr,
@@ -64,12 +61,6 @@
   :is(.destination-counts, .work-range-label, .prs-checked) {
   color: var(--subtle);
 }
-/* A branch and a check are spelt as they are named. */
-:root[data-palette='sortie']
-  :is(.destination-page, .workspace-panel)
-  :is(.prs-branch, .prs-checks .prs-link) {
-  text-transform: none;
-}
 
 /* Labels: a row of choices, a button that acts on the page, a kind, a state, a heading. */
 :root[data-palette='sortie']
@@ -80,15 +71,11 @@
     .inbox-filter button,
     .prs-head > button,
     .work-log-heading > button,
-    .prs-actions button,
     .inbox-open,
     .work-all-threads,
     .work-kind,
     .prs-state,
     .pr-status-token,
-    .prs-check-result,
-    .prs-detail dt,
-    .prs-checks h3,
     .work-planned > summary,
     .work-preview > h2,
     .inbox-row-priority
@@ -100,23 +87,13 @@
 }
 :root[data-palette='sortie']
   :is(.destination-page, .workspace-panel)
-  :is(.segmented button, .range-presets button, .inbox-filter button, .prs-actions button) {
+  :is(.segmented button, .range-presets button, .inbox-filter button) {
   font-size: 11px;
 }
 :root[data-palette='sortie']
   :is(.destination-page, .workspace-panel)
-  :is(
-    .work-kind,
-    .prs-state,
-    .pr-status-token,
-    .prs-check-result,
-    .prs-detail dt,
-    .work-all-threads
-  ) {
+  :is(.work-kind, .prs-state, .pr-status-token, .work-all-threads) {
   font-size: 10.5px;
-}
-:root[data-palette='sortie'] :is(.destination-page, .workspace-panel) .prs-detail dt {
-  color: var(--subtle);
 }
 /* The choice made in a row of them is boxed in the accent, as the open tab is. */
 :root[data-palette='sortie']
@@ -129,7 +106,7 @@
 /* Names: a thread's and a pull request's, as the thread list sets a thread's. */
 :root[data-palette='sortie']
   :is(.destination-page, .workspace-panel)
-  :is(.prs-title, .prs-thread, .prs-detail dd > .prs-link, .work-owner, .inbox-row-thread) {
+  :is(.prs-title, .prs-thread, .work-owner, .inbox-row-thread) {
   font-family: var(--sortie-label);
   font-weight: 700;
   letter-spacing: 0.05em;
@@ -146,16 +123,23 @@
   font-size: 11px;
 }
 /* The pull request that is open is a title card. */
-/* Beside its mark in a row, it is not shrunk back to the row's width: it is laid out as wide as the
-   squeeze then brings to what is left of the row, so a title breaks only where it must. */
-:root[data-palette='sortie'] :is(.destination-page, .workspace-panel) .prs-detail > header > h2 {
-  flex: none;
-  width: calc((100% - 24px) / var(--sortie-squeeze));
+/* Reserve the actions' width before squeezing the title inside its own column. */
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  .prs-detail
+  .thread-prs-insp-head
+  > h2 {
+  flex: 1;
+  min-width: 0;
   font-family: var(--sortie-display);
   font-size: 24px;
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: -0.01em;
+}
+:root[data-palette='sortie'] .prs-detail .thread-prs-insp-title > a {
+  display: block;
+  width: calc(100% / var(--sortie-squeeze));
   transform: scaleX(var(--sortie-squeeze));
   transform-origin: left center;
 }

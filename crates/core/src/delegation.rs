@@ -24,6 +24,7 @@ pub(crate) struct SettledEntry {
     pub(crate) thread_id: String,
     pub(crate) request_id: String,
     pub(crate) caller: Caller,
+    pub(crate) hosted_owner: Option<String>,
     pub(crate) text: String,
     pub(crate) failed: bool,
     pub(crate) expects_external_reply: bool,
@@ -194,6 +195,10 @@ pub struct WorkRequest {
     /// provenance after `caller` is rewritten for pre-Team rollback safety.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_team_caller: Option<ExternalTeamCaller>,
+    /// Originating hosted account subject stamped at admission so outbound
+    /// replies retain provenance across sign-out, account switch, and recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_owner: Option<String>,
 }
 
 impl WorkRequest {
@@ -1710,7 +1715,11 @@ impl Store {
         let expects_external_reply =
             matches!(settlement, Settlement::Deliver | Settlement::Retired)
                 && status != Status::Disconnected;
-        for (request, delivery) in requests.iter().zip(deliveries) {
+        let req_expects: Vec<bool> = requests
+            .iter()
+            .map(|r| expects_external_reply && req_may_reply(&self.root, r))
+            .collect();
+        for ((request, delivery), &expects) in requests.iter().zip(deliveries).zip(&req_expects) {
             if let Some((recipient, exists)) = delivery {
                 conn.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.requestId')=?3 AND json_extract(body,'$.kind')='progress'",params![recipient,id,request.id])?;
                 if exists && settlement == Settlement::Withhold {
@@ -1768,7 +1777,7 @@ impl Store {
                     outcome,
                     Some(&completion_group),
                     reply_id.as_deref(),
-                    expects_external_reply,
+                    expects,
                 )?;
                 settled_external_team = true;
             } else {
@@ -1821,15 +1830,21 @@ impl Store {
         self.settled_outbox
             .as_mut()
             .context("Settling requests inside a transaction `Store::atomically` does not manage")?
-            .extend(requests.into_iter().map(|request| SettledEntry {
-                host: self.host.clone(),
-                thread_id: id.to_owned(),
-                request_id: request.id,
-                caller: request.caller,
-                text: text.clone(),
-                failed,
-                expects_external_reply,
-            }));
+            .extend(
+                requests
+                    .into_iter()
+                    .zip(req_expects)
+                    .map(|(request, expects)| SettledEntry {
+                        host: self.host.clone(),
+                        thread_id: id.to_owned(),
+                        request_id: request.id,
+                        caller: request.caller,
+                        hosted_owner: request.hosted_owner,
+                        text: text.clone(),
+                        failed,
+                        expects_external_reply: expects,
+                    }),
+            );
         Ok(settled)
     }
 
@@ -2002,15 +2017,24 @@ impl Store {
                     [&request.id],
                 )?;
             } else {
-                settle_external_team_row_conn(&tx, &request.id, "retired", None, None, true)?;
+                let req_expects = req_may_reply(&self.root, &request);
+                settle_external_team_row_conn(
+                    &tx,
+                    &request.id,
+                    "retired",
+                    None,
+                    None,
+                    req_expects,
+                )?;
                 retired_ext.push(SettledEntry {
                     host: self.host.clone(),
                     thread_id: id.to_owned(),
                     request_id: request.id.clone(),
                     caller: request.caller.clone(),
+                    hosted_owner: request.hosted_owner.clone(),
                     text: text.clone(),
                     failed: true,
-                    expects_external_reply: true,
+                    expects_external_reply: req_expects,
                 });
                 cleared_external_team = true;
             }
@@ -2334,7 +2358,7 @@ impl Store {
             let invalidated = if settled == 0 {
                 store.conn.execute(
                     "UPDATE requests
-                     SET body = json_set(body, '$.outcome', 'canceled')
+                     SET body = json_set(body, '$.outcome', 'canceled', '$.externalReplyDelivered', json('true'))
                      WHERE thread_id = ?1 AND id = ?2
                        AND json_extract(body, '$.externalTeamCaller') IS NOT NULL
                        AND COALESCE(json_extract(body, '$.outcome'), '') NOT IN ('canceled', 'replied', 'retired')",
@@ -3690,7 +3714,44 @@ pub(crate) struct UndeliveredExternalReply {
     pub(crate) text: String,
 }
 
+fn req_may_reply(root: &std::path::Path, r: &WorkRequest) -> bool {
+    !matches!(&r.caller, Caller::ExternalTeam { email, verified_org, .. } if email.is_some() || *verified_org)
+        || crate::team_sharing::hosted_root_may_proceed(root, |s| {
+            s.is_live() && r.hosted_owner.as_deref() == s.owner()
+        })
+}
+
 impl Store {
+    /// Returns `Some((hosted_owner, is_canceled))` if `requests` has a row for `id`, else `None`.
+    pub(crate) fn request_hosted_state(&self, id: &str) -> Result<Option<(Option<String>, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(body,'$.hostedOwner'), \
+                 COALESCE(json_extract(body,'$.outcome'),'')='canceled' \
+                 FROM requests WHERE id=?1",
+                [id],
+                |r| {
+                    let owner = r
+                        .get::<_, Option<String>>(0)?
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    Ok((owner, r.get::<_, bool>(1)?))
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn external_reply_deliverable(&self, tid: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE thread_id=?1 AND id=?2 \
+             AND COALESCE(json_extract(body,'$.outcome'),'') != 'canceled' \
+             AND COALESCE(json_extract(body,'$.externalReplyDelivered'),0) = 0)",
+            params![tid, id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn undelivered_external_replies(&self) -> Result<Vec<UndeliveredExternalReply>> {
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.thread_id,

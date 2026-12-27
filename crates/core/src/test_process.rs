@@ -81,6 +81,51 @@ extern "C" fn remove_own_settings() {
     }
 }
 
+// The shared-workspace registry (`river_pilot_harness::environment`) is
+// process-wide and never shrinks: once one test registers a workspace, every
+// later test in the process runs the extra Git inspection shared checkouts
+// get, and tests that count the Git commands they start fail by chance. A
+// test that registers one runs in its own process
+// (`team_sharing::tests::run_isolated_shared_ws_test`), and the main test
+// process (any run not started with `--exact` for a single test) fails as it
+// exits if a test registered one in it anyway.
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn main_process_keeps_no_shared_workspace() {
+        unsafe extern "C" {
+            fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+        }
+        // SAFETY: `refuse_a_shared_workspace` takes nothing and returns
+        // nothing, as ISO C `atexit` asks.
+        unsafe { atexit(refuse_a_shared_workspace) };
+    }
+}
+
+/// Fails the main test process as it exits if a test in it registered a
+/// shared workspace or latched the registry closed.
+extern "C" fn refuse_a_shared_workspace() {
+    if !(river_pilot_harness::environment::has_shared_workspaces()
+        || river_pilot_harness::environment::is_shared_workspaces_fail_closed())
+        || std::env::args_os().any(|arg| arg == "--exact")
+    {
+        return;
+    }
+    eprintln!(
+        "river-pilot-core tests: a test registered a shared workspace in the main test \
+         process. Run a test that registers one in its own process with \
+         `team_sharing::tests::run_isolated_shared_ws_test`."
+    );
+    // `_exit` skips the exit handlers still to run, which may include the
+    // one that removes this process's settings folder.
+    remove_own_settings();
+    unsafe extern "C" {
+        fn _exit(code: std::ffi::c_int) -> !;
+    }
+    // SAFETY: ends the process without running the remaining exit handlers
+    // again, which `std::process::exit` from one would.
+    unsafe { _exit(101) };
+}
+
 // A test that reads what is logged sets a subscriber for its own thread
 // (`tracing::subscriber::set_default`). tracing-core caches, per log line,
 // whether any subscriber wants it, when the line is first reached; while

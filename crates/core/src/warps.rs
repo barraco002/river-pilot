@@ -2005,8 +2005,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
                         store.delete_warp(&warp)
                     })?;
                 let stop_external =
-                    match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, &warp)
-                    {
+                    match crate::team_sharing::on_warp_deleted(core, &mut store, &warp) {
                         Ok(rev) => rev,
                         Err(error) => {
                             tracing::warn!(

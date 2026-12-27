@@ -1,5 +1,13 @@
 import { expect, it } from 'vitest';
-import { groupPeers, peerExcerpt, peerLabel, peerText, scriptName } from '../src/peerRows';
+import {
+  externalPeerId,
+  externalSenderName,
+  groupPeers,
+  peerExcerpt,
+  peerLabel,
+  peerText,
+  scriptName,
+} from '../src/peerRows';
 import type { Item } from '../src/types';
 
 const base: Item = {
@@ -84,4 +92,18 @@ it('labels an advisory review apart from a plain message', () => {
   expect(peerLabel({ kind: 'message', review: true })).toBe('review');
   expect(peerLabel({ kind: 'message' })).toBe('message');
   expect(peerLabel({ kind: 'watch' })).toBe('digest');
+});
+
+it('names external teammate senders cleanly and leaves local thread ids to ThreadReference', () => {
+  const longHex = 'd3c36204ff9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c';
+  expect(externalPeerId(`external:${longHex}`)).toBe(longHex);
+  expect(externalSenderName(`external:${longHex}`)).toBe('Teammate (d3c36204…)');
+  expect(externalSenderName('external:alice_dev@example.com')).toBe(
+    'Teammate (alice_dev@example.com)',
+  );
+  expect(externalSenderName('external:peer-bob')).toBe('Teammate (peer-bob)');
+  expect(externalSenderName('external:')).toBe('Teammate');
+  expect(externalSenderName('external:   ')).toBe('Teammate');
+  expect(externalSenderName('0b5f4c1e-9a7d-4a43-8d0e-3c1b2a9f6e10')).toBeUndefined();
+  expect(externalSenderName('externalized-thread-id')).toBeUndefined();
 });

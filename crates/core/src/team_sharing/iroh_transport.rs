@@ -36,7 +36,7 @@ use super::{
     PAIR_OFFER_TTL, RemoteRequestRoute, RemoteRoute, ShareAccessRequest, TEAM_ALPN,
     TEAM_WIRE_VERSION, TeamPeerRecord, TeamPeersConfig, TeamReplyOutboxEntry, TeamRequest,
     TeamResponse, TeamSharingDb, evaluate_share_access,
-    iroh_protocol::{read_frame_with_header_timeout, sharing_enabled},
+    iroh_protocol::{external_reply_peer_event, read_frame_with_header_timeout, sharing_enabled},
     metrics::{TeamMetrics, inc, shared_metrics},
     peers_config::{is_known_peer_in_memory, validate_hints},
     routing::ExtFut,
@@ -44,7 +44,7 @@ use super::{
 };
 use crate::{
     app::Core,
-    delegation::{Caller, SettledEntry},
+    delegation::{Caller, PeerKind, SettledEntry},
     phone_endpoint::TeamDialLease,
     records::ThreadView,
 };
@@ -55,6 +55,7 @@ const REQUEST_ROUTE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_GRANT_FANS: usize = 32;
 const PEER_LIST_GRANTS_TIMEOUT: Duration = Duration::from_secs(4);
 const LIST_GRANTS_DEADLINE: Duration = Duration::from_secs(20);
+const OUTBOX_ATTEST_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_REPLY_TEXT_CHARS: usize = 12 * 1024;
 const MAX_REPLY_FRAMED_BYTES: usize = crate::delegation::MAX_EVENT_BYTES - 2048;
 const NO_REPLY_ERR: &str =
@@ -74,10 +75,13 @@ struct OutboxState {
     /// Per-root `(wanted_gen, completed_gen)` reconciliation watermark so a concurrent
     /// enqueue failure invalidation can never be overwritten by an older snapshot.
     reconcile_gen: HashMap<PathBuf, (u64, u64)>,
+    /// Last outbox-driven attestation invalidation timestamp per root so persistent
+    /// peer rejections cannot storm coordinator `/attest` across rapid flushes.
+    last_attest_refresh: HashMap<PathBuf, Instant>,
 }
 static OUTBOX: LazyLock<Mutex<OutboxState>> = LazyLock::new(Default::default);
 
-fn invalidate_reconcile(root: &Path) {
+pub(super) fn invalidate_reconcile(root: &Path) {
     let mut g = OUTBOX.lock();
     let e = g.reconcile_gen.entry(root.to_path_buf()).or_insert((1, 0));
     e.0 = e.0.wrapping_add(1);
@@ -240,11 +244,31 @@ pub struct ShareMembersDiscovery {
     pub errors: Vec<String>,
 }
 
+struct CallLease(TeamDialLease, Option<Arc<super::HostedSession>>);
+impl CallLease {
+    fn ensure_live(&self) -> Result<()> {
+        self.1
+            .as_deref()
+            .map_or(Ok(()), super::HostedSession::ensure_live)
+    }
+    async fn wait_shutdown(&mut self) {
+        match self.1.as_deref() {
+            Some(s) => tokio::select! {
+                biased;
+                () = s.cancelled() => {}
+                () = self.0.wait_shutdown() => {}
+            },
+            None => self.0.wait_shutdown().await,
+        }
+    }
+}
+
 struct PooledConn {
     conn: Connection,
     last_used: Instant,
     supports_reply_delivery: bool,
     attest_digest: Option<[u8; 32]>,
+    hosted_session: Option<Arc<super::HostedSession>>,
 }
 
 type PoolKey = (EndpointId, bool);
@@ -262,11 +286,18 @@ fn attestation_digest(attestation: Option<&str>) -> Option<[u8; 32]> {
     attestation.map(|tok| sha2::Sha256::digest(tok.as_bytes()).into())
 }
 
-pub(crate) async fn record_hosted_peer_relays(root: &Path, ep: EndpointId, relays: Vec<String>) {
+pub(crate) async fn record_hosted_peer_relays(
+    session: &Arc<super::HostedSession>,
+    ep: EndpointId,
+    relays: Vec<String>,
+) {
     let now = chrono::Utc::now().timestamp_millis();
     {
         let mut g = HOSTED_PEER_RELAYS.lock();
-        let map = g.entry(root.to_path_buf()).or_default();
+        if !session.is_live() {
+            return;
+        }
+        let map = g.entry(session.root.clone()).or_default();
         if map.len() >= MAX_HOSTED_PEER_HINTS
             && !map.contains_key(&ep)
             && let Some(old) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k)
@@ -275,10 +306,12 @@ pub(crate) async fn record_hosted_peer_relays(root: &Path, ep: EndpointId, relay
         }
         map.insert(ep, (relays.clone(), now));
     }
-    let (root, ep_s) = (root.to_path_buf(), ep.to_string());
+    let (session, ep_s) = (Arc::clone(session), ep.to_string());
     let _ = tokio::task::spawn_blocking(move || {
         let _g = super::rpcs::lock_share_mutations();
-        if let Ok(Some(mut db)) = TeamSharingDb::open_if_exists(&root) {
+        if session.is_live()
+            && let Ok(Some(mut db)) = TeamSharingDb::open_if_exists(&session.root)
+        {
             let _ = db.upsert_hosted_peer_relays(&ep_s, &relays);
         }
     })
@@ -326,18 +359,31 @@ fn load_local_ep(root: &Path, host: &str) -> Result<EndpointId> {
     Ok(river_pilot_net::SecretKey::from_bytes(key.bytes()).public())
 }
 
-async fn mint_hosted_attestation(c: &Core, ep: EndpointId) -> Option<String> {
+async fn mint_hosted_attestation(
+    c: &Core,
+    session: &Arc<super::HostedSession>,
+    ep: EndpointId,
+) -> Option<String> {
     for d in super::directories()
         .into_iter()
         .filter(|d| d.is_available(c))
     {
-        if let Ok(Some(t)) = d.mint_attestation(c, ep).await
+        if let Ok(Some(t)) = session.run(d.mint_attestation(c, ep)).await
             && !t.is_empty()
         {
             return Some(t);
         }
     }
     None
+}
+
+fn invalidate_hosted_attestation(c: &Core, ep: EndpointId) {
+    for d in super::directories()
+        .into_iter()
+        .filter(|d| d.is_available(c))
+    {
+        d.invalidate_attestation(c, ep);
+    }
 }
 
 #[derive(Default)]
@@ -359,9 +405,14 @@ impl PoolState {
         &mut self,
         key: PoolKey,
         digest: Option<[u8; 32]>,
+        session: Option<&Arc<super::HostedSession>>,
     ) -> Option<(Connection, bool, bool)> {
         let e = self.conns.get_mut(&key)?;
-        (e.conn.close_reason().is_none() && e.attest_digest == digest).then(|| {
+        let ok = match session {
+            Some(s) => s.is_live() && e.hosted_session.as_ref().is_some_and(|x| Arc::ptr_eq(x, s)),
+            None => e.hosted_session.is_none(),
+        };
+        (e.conn.close_reason().is_none() && e.attest_digest == digest && ok).then(|| {
             e.last_used = Instant::now();
             (e.conn.clone(), true, e.supports_reply_delivery)
         })
@@ -395,17 +446,45 @@ fn build_addr(ep: EndpointId, relays: &[String], addrs: &[String]) -> EndpointAd
         .fold(a, EndpointAddr::with_ip_addr)
 }
 
+#[derive(Debug)]
+struct PeerAttestationExpired;
+
+impl std::fmt::Display for PeerAttestationExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(map_remote_error("attestation_expired"))
+    }
+}
+
+impl std::error::Error for PeerAttestationExpired {}
+
+fn is_attestation_expired_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| c.is::<PeerAttestationExpired>())
+}
+
+fn is_rpc_attestation_expired(res: &Result<(TeamResponse, bool)>) -> bool {
+    match res {
+        Ok((TeamResponse::Error { code, .. }, _)) => code == "attestation_expired",
+        Err(err) => is_attestation_expired_err(err),
+        _ => false,
+    }
+}
+
 fn resp_err(resp: TeamResponse, op: &str) -> anyhow::Error {
     match resp {
+        TeamResponse::Error { code, .. } if code == "attestation_expired" => {
+            anyhow::Error::new(PeerAttestationExpired)
+        }
         TeamResponse::Error { code, .. } => anyhow!("{}", map_remote_error(&code)),
         _ => anyhow!("Unexpected {op} response"),
     }
 }
 
-enum DeliverOutcome {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DeliverOutcome {
     Delivered,
     PermanentReject,
     TransientError,
+    AttestationExpired,
 }
 
 async fn exchange_with_timeout(
@@ -430,19 +509,22 @@ async fn exchange_with_lease_timeout(
     conn: &Connection,
     req: &TeamRequest,
     header_wait: Duration,
-    lease: &mut TeamDialLease,
+    lease: &mut CallLease,
 ) -> Result<TeamResponse> {
-    tokio::select! {
+    lease.ensure_live()?;
+    let resp = tokio::select! {
         biased;
         () = lease.wait_shutdown() => bail!("Team Iroh endpoint shutting down"),
-        res = exchange_with_timeout(conn, req, header_wait) => res,
-    }
+        res = exchange_with_timeout(conn, req, header_wait) => res?,
+    };
+    lease.ensure_live()?;
+    Ok(resp)
 }
 
 async fn exchange_with_lease(
     conn: &Connection,
     req: &TeamRequest,
-    lease: &mut TeamDialLease,
+    lease: &mut CallLease,
 ) -> Result<TeamResponse> {
     exchange_with_lease_timeout(conn, req, STEP_DEADLINE, lease).await
 }
@@ -549,6 +631,23 @@ impl IrohTeamTransport {
         }
     }
 
+    pub(crate) fn evict_hosted_session(&self, session: &super::HostedSession) {
+        let mut removed = Vec::new();
+        self.pool.lock().conns.retain(|&(_, hosted), e| {
+            let drop_it = hosted
+                && e.hosted_session
+                    .as_ref()
+                    .is_none_or(|x| std::ptr::eq(Arc::as_ptr(x), session) || !x.is_live());
+            if drop_it {
+                removed.push(e.conn.clone());
+            }
+            !drop_it
+        });
+        removed
+            .iter()
+            .for_each(|c| self.close_evicted(c, CloseCode::TEAM_REVOKED, "Hosted session ended"));
+    }
+
     pub fn clear(&self) {
         let drained: Vec<_> = {
             let mut g = self.pool.lock();
@@ -624,17 +723,26 @@ impl IrohTeamTransport {
         self.reaper_wake.notify_one();
     }
 
-    fn acquire_lease(&self) -> Result<TeamDialLease> {
-        (self.lease_fn)().ok_or_else(|| anyhow!("Team Iroh endpoint is not ready"))
+    fn acquire_lease(&self, hosted: Option<&Arc<super::HostedSession>>) -> Result<CallLease> {
+        hosted
+            .map(Arc::as_ref)
+            .map_or(Ok(()), super::HostedSession::ensure_live)?;
+        let dial = (self.lease_fn)().ok_or_else(|| anyhow!("Team Iroh endpoint is not ready"))?;
+        Ok(CallLease(dial, hosted.cloned()))
     }
 
-    async fn dial(&self, addr: EndpointAddr, lease: &mut TeamDialLease) -> Result<Connection> {
-        let dialer = lease.dialer.clone();
+    async fn dial(&self, addr: EndpointAddr, lease: &mut CallLease) -> Result<Connection> {
+        lease.ensure_live()?;
+        let dialer = lease.0.dialer.clone();
         let res = tokio::select! {
             biased;
             () = lease.wait_shutdown() => Err(anyhow!("Team Iroh endpoint shutting down")),
             r = timeout(STEP_DEADLINE, dialer.connect(addr, TEAM_ALPN)) => match r {
-                Ok(Ok(conn)) => Ok(conn),
+                Ok(Ok(conn)) if lease.ensure_live().is_ok() => Ok(conn),
+                Ok(Ok(conn)) => {
+                    Close::new(CloseCode::TEAM_REVOKED, "Hosted session ended").apply(&conn);
+                    Err(anyhow!("Hosted session ended"))
+                }
                 Ok(Err(_)) => Err(anyhow!("Teammate unreachable")),
                 Err(_) => Err(anyhow!("Timed out dialing teammate")),
             },
@@ -650,29 +758,34 @@ impl IrohTeamTransport {
     async fn connect_target(
         &self,
         peer: &TeamPeerRecord,
-        attestation: Option<String>,
-        lease: &mut TeamDialLease,
+        attestation: Option<super::HostedAtt>,
+        lease: &mut CallLease,
     ) -> Result<(Connection, bool, bool)> {
         self.sweep_idle();
         let hosted = attestation.is_some();
-        let cur_digest = attestation_digest(attestation.as_deref());
+        let hosted_session = attestation.as_ref().map(|a| Arc::clone(&a.1));
+        let cur_digest = attestation_digest(attestation.as_ref().map(|a| a.0.as_str()));
         let id: EndpointId = peer
             .peer_id
             .parse()
             .map_err(|_| anyhow!("Invalid peer endpoint ID"))?;
         let key = (id, hosted);
-        let target_ok = || {
-            if hosted {
-                self.core.as_ref().is_some_and(|c| {
-                    sharing_enabled(c)
-                        && c.state.config.lock().team_sharing.hosted_directory_enabled
-                })
-            } else {
-                (self.auth_check)(&id)
+        let target_ok = || match hosted_session.as_ref() {
+            Some(s) => {
+                s.is_live()
+                    && self.core.as_ref().is_some_and(|c| {
+                        sharing_enabled(c)
+                            && c.state.config.lock().team_sharing.hosted_directory_enabled
+                    })
             }
+            None => (self.auth_check)(&id),
         };
         ensure!(target_ok(), "Teammate access revoked");
-        if let Some(hit) = self.pool.lock().reuse(key, cur_digest) {
+        if let Some(hit) = self
+            .pool
+            .lock()
+            .reuse(key, cur_digest, hosted_session.as_ref())
+        {
             return Ok(hit);
         }
         // Serialize cold/reconnecting dial+Hello attempts per peer so concurrent RPCs
@@ -686,7 +799,7 @@ impl IrohTeamTransport {
         ensure!(target_ok(), "Teammate access revoked");
         let (token_before, replaced_stale) = {
             let mut g = self.pool.lock();
-            if let Some(hit) = g.reuse(key, cur_digest) {
+            if let Some(hit) = g.reuse(key, cur_digest, hosted_session.as_ref()) {
                 return Ok(hit);
             }
             (g.token(&id), g.conns.remove(&key).map(|e| e.conn))
@@ -700,7 +813,7 @@ impl IrohTeamTransport {
         let hello = TeamRequest::Hello {
             version: TEAM_WIRE_VERSION,
             host_id: Some(self.host_id.clone()),
-            attestation,
+            attestation: attestation.map(|a| a.0),
             relays: if hosted {
                 super::current_team_relays()
             } else {
@@ -723,7 +836,7 @@ impl IrohTeamTransport {
             Close::new(CloseCode::TEAM_REVOKED, "Revoked during connect").apply(&conn);
             bail!("Teammate access revoked");
         }
-        if let Some(hit) = g.reuse(key, cur_digest) {
+        if let Some(hit) = g.reuse(key, cur_digest, hosted_session.as_ref()) {
             drop(g);
             Close::new(CloseCode::CANCELLED, "Duplicate team connection").apply(&conn);
             return Ok(hit);
@@ -735,6 +848,7 @@ impl IrohTeamTransport {
                 last_used: Instant::now(),
                 supports_reply_delivery,
                 attest_digest: cur_digest,
+                hosted_session,
             },
         );
         drop(g);
@@ -749,10 +863,14 @@ impl IrohTeamTransport {
         Ok(self.rpc_checked(peer, None, req, false).await?.0)
     }
 
-    async fn rpc_checked(
+    fn retry_allowed(&self, id: &EndpointId, hs: Option<&Arc<super::HostedSession>>) -> bool {
+        hs.map_or_else(|| (self.auth_check)(id), |s| s.is_live())
+    }
+
+    pub(super) async fn rpc_checked(
         &self,
         peer: &TeamPeerRecord,
-        attestation: Option<String>,
+        attestation: Option<super::HostedAtt>,
         req: &TeamRequest,
         require_reply_delivery: bool,
     ) -> Result<(TeamResponse, bool)> {
@@ -761,7 +879,7 @@ impl IrohTeamTransport {
             .parse()
             .map_err(|_| anyhow!("Invalid peer endpoint ID"))?;
         let key = (id, attestation.is_some());
-        let mut lease = self.acquire_lease()?;
+        let mut lease = self.acquire_lease(attestation.as_ref().map(|a| &a.1))?;
         let (conn, was_pooled, supports_replies) = self
             .connect_target(peer, attestation.clone(), &mut lease)
             .await?;
@@ -769,10 +887,13 @@ impl IrohTeamTransport {
             !require_reply_delivery || supports_replies,
             "{NO_REPLY_ERR}"
         );
-        let retry_allowed = attestation.is_some() || (self.auth_check)(&id);
+        let retry_allowed = self.retry_allowed(&id, lease.1.as_ref());
         match exchange_with_lease(&conn, req, &mut lease).await {
             Ok(resp) => {
-                if let Some(e) = self.pool.lock().conns.get_mut(&key) {
+                if matches!(&resp, TeamResponse::Error { code, .. } if code == "attestation_expired")
+                {
+                    self.evict_if_same(key, &conn);
+                } else if let Some(e) = self.pool.lock().conns.get_mut(&key) {
                     e.last_used = Instant::now();
                 }
                 Ok((resp, false))
@@ -783,7 +904,10 @@ impl IrohTeamTransport {
                     self.connect_target(peer, attestation, &mut lease).await?;
                 ensure!(!require_reply_delivery || fresh_replies, "{NO_REPLY_ERR}");
                 let resp = exchange_with_lease(&fresh, req, &mut lease).await?;
-                if let Some(e) = self.pool.lock().conns.get_mut(&key) {
+                if matches!(&resp, TeamResponse::Error { code, .. } if code == "attestation_expired")
+                {
+                    self.evict_if_same(key, &fresh);
+                } else if let Some(e) = self.pool.lock().conns.get_mut(&key) {
                     e.last_used = Instant::now();
                 }
                 Ok((resp, true))
@@ -815,7 +939,7 @@ impl IrohTeamTransport {
             validate_hints(relays, addrs)?,
             validate_hints(my_relays, my_addrs)?,
         );
-        let mut lease = self.acquire_lease()?;
+        let mut lease = self.acquire_lease(None)?;
         let conn = self
             .dial(build_addr(ep, &relays, &addrs), &mut lease)
             .await?;
@@ -852,7 +976,7 @@ impl IrohTeamTransport {
         &self,
         c: &Core,
         peer: &TeamPeerRecord,
-        attestation: Option<String>,
+        attestation: Option<super::HostedAtt>,
         msg: OutboxPayload,
     ) -> DeliverOutcome {
         use DeliverOutcome::*;
@@ -860,29 +984,32 @@ impl IrohTeamTransport {
             return PermanentReject;
         };
         let key = (id, attestation.is_some());
-        let (caller, share_id, thread_id) = (msg.caller, msg.share_id, msg.thread_id);
+        let mut msg = msg;
         let req = TeamRequest::DeliverResult {
-            request_id: msg.ext_id,
-            share_id: share_id.clone(),
-            thread_id: thread_id.clone(),
-            payload: msg.payload,
+            request_id: msg.ext_id.clone(),
+            share_id: msg.share_id.clone(),
+            thread_id: msg.thread_id.clone(),
+            payload: std::mem::take(&mut msg.payload),
         };
-        let auth =
-            || reply_still_authorized_async(c, &peer.peer_id, &caller, &share_id, &thread_id);
+        let att_sess = attestation.as_ref().map(|a| &a.1);
+        let auth = || reply_still_authorized_async(c, &peer.peer_id, &msg, att_sess);
+        let hs = att_sess.map(Arc::as_ref);
         for attempt in 0..2 {
             match auth().await {
                 Ok(true) => {}
                 Ok(false) => return PermanentReject,
                 Err(_) => return TransientError,
             }
-            let Ok(mut lease) = self.acquire_lease() else {
+            let Ok(mut lease) = self.acquire_lease(attestation.as_ref().map(|a| &a.1)) else {
                 return TransientError;
             };
-            let Ok((conn, pooled, _)) = self
+            let (conn, pooled, _) = match self
                 .connect_target(peer, attestation.clone(), &mut lease)
                 .await
-            else {
-                return TransientError;
+            {
+                Ok(v) => v,
+                Err(err) if is_attestation_expired_err(&err) => return AttestationExpired,
+                Err(_) => return TransientError,
             };
             let retry = |p| {
                 let again = p && attempt == 0;
@@ -909,6 +1036,10 @@ impl IrohTeamTransport {
                         Ok(false) => { let _ = s.reset(0u32.into()); return Some(Err(PermanentReject)); }
                         Err(_) => { let _ = s.reset(0u32.into()); return Some(Err(TransientError)); }
                     }
+                    if hs.is_some_and(|s| !s.is_live()) {
+                        let _ = s.reset(0u32.into());
+                        return Some(Err(TransientError));
+                    }
                     write_frame(&mut s, &req).await.ok()?;
                     Some(Ok(read_frame_with_header_timeout(&mut r, STEP_DEADLINE).await.ok()?))
                 } => res,
@@ -923,7 +1054,7 @@ impl IrohTeamTransport {
                 }
                 Some(Ok(TeamResponse::Error { ref code, .. })) if code == "attestation_expired" => {
                     self.evict_if_same(key, &conn);
-                    return TransientError;
+                    return AttestationExpired;
                 }
                 Some(Ok(TeamResponse::Error { ref code, .. }))
                     if matches!(
@@ -1273,9 +1404,22 @@ impl IrohTeamTransport {
             .await
             .map_err(|_| anyhow!("Share discovery timed out"))??;
         let allowed_hosts = super::decode_route_hosts(&root_route.host_id);
+        let rank_of = |hid: &str| {
+            allowed_hosts
+                .iter()
+                .position(|h| h == hid)
+                .unwrap_or(usize::MAX)
+        };
         let resolved_hids: HashSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
-        let (mut threads, mut routes, mut seen, mut errors) =
-            (Vec::new(), Vec::new(), HashSet::new(), Vec::new());
+        struct DiscoveredMember {
+            summary: ExternalThreadSummary,
+            summary_rank: usize,
+            first_rank: usize,
+            first_idx: usize,
+            hosts: Vec<String>,
+        }
+        let mut members: HashMap<String, DiscoveredMember> = HashMap::new();
+        let mut errors = Vec::new();
         let (mut any_ok, mut truncated, mut all_revoked, mut root_tid) =
             (false, false, true, None::<String>);
         for hid in &allowed_hosts {
@@ -1289,18 +1433,8 @@ impl IrohTeamTransport {
             share_id: root_route.root_share_id.clone(),
             min_share_set_version: Some(root_route.version),
         };
-        let mut futs = FuturesUnordered::new();
-        for (peer, hid) in targets {
-            let (att, req) = (att.clone(), req.clone());
-            futs.push(async move {
-                let res =
-                    tokio::time::timeout_at(deadline, self.rpc_checked(&peer, att, &req, false))
-                        .await;
-                (hid, res)
-            });
-        }
-        while let Some((hid, res)) = futs.next().await {
-            match res {
+        let mut fold_resp =
+            |hid: String, res: std::result::Result<Result<(TeamResponse, bool)>, _>| match res {
                 Ok(Ok((TeamResponse::WarpThreads(wt), _))) => {
                     any_ok = true;
                     all_revoked = false;
@@ -1308,16 +1442,32 @@ impl IrohTeamTransport {
                     if wt.target_kind == super::ShareTargetKind::Thread {
                         root_tid = Some(wt.target_id.clone());
                     }
-                    for t in wt.threads {
-                        if seen.insert(t.id.clone()) {
-                            routes.push(RemoteRoute {
-                                object_kind: "thread".into(),
-                                object_id: t.id.clone(),
-                                host_id: hid.clone(),
-                                expires_at_ms: exp,
-                                ..root_route.clone()
-                            });
-                            threads.push(t);
+                    let hrank = rank_of(&hid);
+                    for (idx, t) in wt.threads.into_iter().enumerate() {
+                        match members.entry(t.id.clone()) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(DiscoveredMember {
+                                    summary: t,
+                                    summary_rank: hrank,
+                                    first_rank: hrank,
+                                    first_idx: idx,
+                                    hosts: vec![hid.clone()],
+                                });
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                let m = e.get_mut();
+                                if !m.hosts.contains(&hid) {
+                                    m.hosts.push(hid.clone());
+                                }
+                                if (hrank, idx) < (m.first_rank, m.first_idx) {
+                                    m.first_rank = hrank;
+                                    m.first_idx = idx;
+                                }
+                                if fresher_or_higher_rank(&t, hrank, &m.summary, m.summary_rank) {
+                                    m.summary = t;
+                                    m.summary_rank = hrank;
+                                }
+                            }
                         }
                     }
                 }
@@ -1349,7 +1499,85 @@ impl IrohTeamTransport {
                     truncated = true;
                     errors.push(format!("{hid}: Share discovery timed out"));
                 }
-            }
+            };
+        let remint_cell: Arc<
+            tokio::sync::OnceCell<std::result::Result<Option<super::HostedAtt>, String>>,
+        > = Arc::new(tokio::sync::OnceCell::new());
+        let hs = att.as_ref().map(|a| Arc::clone(&a.1));
+        let mut futs = FuturesUnordered::new();
+        for (peer, hid) in targets {
+            let (att, req, remint_cell, hs) =
+                (att.clone(), req.clone(), remint_cell.clone(), hs.clone());
+            futs.push(async move {
+                let res = tokio::time::timeout_at(
+                    deadline,
+                    self.rpc_checked(&peer, att.clone(), &req, false),
+                )
+                .await;
+                if let Some(ref session) = hs
+                    && res.as_ref().is_ok_and(is_rpc_attestation_expired)
+                {
+                    let refreshed = remint_cell
+                        .get_or_init(|| async {
+                            let rem =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                return Err("Share discovery timed out".to_owned());
+                            }
+                            match tokio::time::timeout(
+                                rem,
+                                self.remint_route_attestation(root_route, session),
+                            )
+                            .await
+                            {
+                                Ok(Ok(fresh)) => Ok(fresh),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(_) => Err("Share discovery timed out".to_owned()),
+                            }
+                        })
+                        .await;
+                    let retry_res = match refreshed {
+                        Ok(fresh_att) => {
+                            tokio::time::timeout_at(
+                                deadline,
+                                self.rpc_checked(&peer, fresh_att.clone(), &req, false),
+                            )
+                            .await
+                        }
+                        Err(msg) => Ok(Err(anyhow!("{msg}"))),
+                    };
+                    return (hid, retry_res);
+                }
+                (hid, res)
+            });
+        }
+        while let Some((hid, res)) = futs.next().await {
+            fold_resp(hid, res);
+        }
+        let mut ordered: Vec<DiscoveredMember> = members.into_values().collect();
+        ordered.sort_by(|a, b| {
+            (a.first_rank, a.first_idx, a.summary.id.as_str()).cmp(&(
+                b.first_rank,
+                b.first_idx,
+                b.summary.id.as_str(),
+            ))
+        });
+        let (mut threads, mut routes) = (
+            Vec::with_capacity(ordered.len()),
+            Vec::with_capacity(ordered.len()),
+        );
+        for mut m in ordered {
+            m.hosts
+                .sort_by(|a, b| (rank_of(a), a.as_str()).cmp(&(rank_of(b), b.as_str())));
+            m.hosts.dedup();
+            routes.push(RemoteRoute {
+                object_kind: "thread".into(),
+                object_id: m.summary.id.clone(),
+                host_id: super::encode_route_hosts(&m.hosts),
+                expires_at_ms: exp,
+                ..root_route.clone()
+            });
+            threads.push(m.summary);
         }
         let (ns, sid, ver) = (
             root_route.namespace.clone(),
@@ -1357,7 +1585,10 @@ impl IrohTeamTransport {
             root_route.version,
         );
         if any_ok {
+            let hs = hs.clone();
             with_team_db_mut(&self.root, &self.host_id, move |db| {
+                hs.as_deref()
+                    .map_or(Ok(()), super::HostedSession::ensure_live)?;
                 db.replace_share_member_routes(&super::db::ShareMemberRouteSync {
                     namespace: &ns,
                     root_share_id: &sid,
@@ -1376,6 +1607,8 @@ impl IrohTeamTransport {
         }
         if all_revoked && !errors.is_empty() {
             let _ = with_team_db_mut(&self.root, &self.host_id, move |db| {
+                hs.as_deref()
+                    .map_or(Ok(()), super::HostedSession::ensure_live)?;
                 db.delete_remote_routes_for_share(&ns, &sid, ver)
             })
             .await;
@@ -1389,17 +1622,7 @@ impl IrohTeamTransport {
         )
     }
 
-    async fn resolve_route_targets(
-        &self,
-        r: &RemoteRoute,
-    ) -> Result<(Vec<(TeamPeerRecord, String)>, Option<String>, Option<i64>)> {
-        let Some(dir_id) = r.namespace.strip_prefix("dir:") else {
-            return Ok((
-                vec![(self.peer_for_route(r)?, r.host_id.clone())],
-                None,
-                None,
-            ));
-        };
+    fn hosted_directory(&self, dir_id: &str) -> Result<(&Core, Arc<dyn super::TeamDirectory>)> {
         let core_ok = self.core.as_ref().is_some_and(|c| {
             sharing_enabled(c) && c.state.config.lock().team_sharing.hosted_directory_enabled
         });
@@ -1409,10 +1632,54 @@ impl IrohTeamTransport {
             .into_iter()
             .find(|d| d.id() == dir_id && d.is_available(core))
             .context("Team directory is not available")?;
+        Ok((core, dir))
+    }
+
+    async fn mint_dir_attestation(
+        &self,
+        core: &Core,
+        session: &Arc<super::HostedSession>,
+        dir: &dyn super::TeamDirectory,
+        invalidate: bool,
+    ) -> Result<super::HostedAtt> {
+        session.ensure_live()?;
+        let (root, host_id) = (self.root.clone(), self.host_id.clone());
+        let local_ep = tokio::task::spawn_blocking(move || load_local_ep(&root, &host_id))
+            .await
+            .context("joining local endpoint key load")??;
+        if invalidate {
+            dir.invalidate_attestation(core, local_ep);
+        }
+        let tok = session
+            .run(dir.mint_attestation(core, local_ep))
+            .await?
+            .filter(|t| !t.is_empty())
+            .context("Team directory did not return an attestation")?;
+        Ok((tok, Arc::clone(session)))
+    }
+
+    async fn resolve_route_targets(
+        &self,
+        r: &RemoteRoute,
+    ) -> Result<(
+        Vec<(TeamPeerRecord, String)>,
+        Option<super::HostedAtt>,
+        Option<i64>,
+    )> {
+        let Some(dir_id) = r.namespace.strip_prefix("dir:") else {
+            return Ok((
+                vec![(self.peer_for_route(r)?, r.host_id.clone())],
+                None,
+                None,
+            ));
+        };
+        let (core, dir) = self.hosted_directory(dir_id)?;
+        let session =
+            super::sync_hosted_session(core).context("Hosted team sharing is not active")?;
         let allowed = super::decode_route_hosts(&r.host_id);
         let host_filter = (allowed.len() == 1).then(|| allowed[0].as_str());
-        let mut candidates: Vec<(bool, usize, i64, TeamPeerRecord, String)> = dir
-            .resolve_owner_hosts(core, &r.owner_id, host_filter)
+        let mut candidates: Vec<(bool, usize, i64, TeamPeerRecord, String)> = session
+            .run(dir.resolve_owner_hosts(core, &r.owner_id, host_filter))
             .await?
             .into_iter()
             .filter_map(|h| {
@@ -1453,15 +1720,9 @@ impl IrohTeamTransport {
             !candidates.is_empty(),
             "No active host found for teammate share"
         );
-        let (root, host_id) = (self.root.clone(), self.host_id.clone());
-        let local_ep = tokio::task::spawn_blocking(move || load_local_ep(&root, &host_id))
-            .await
-            .context("joining local endpoint key load")??;
-        let att = dir
-            .mint_attestation(core, local_ep)
-            .await?
-            .filter(|t| !t.is_empty())
-            .context("Team directory did not return an attestation")?;
+        let att = self
+            .mint_dir_attestation(core, &session, &*dir, false)
+            .await?;
         Ok((
             candidates
                 .into_iter()
@@ -1472,15 +1733,56 @@ impl IrohTeamTransport {
         ))
     }
 
+    pub(super) async fn remint_route_attestation(
+        &self,
+        r: &RemoteRoute,
+        session: &Arc<super::HostedSession>,
+    ) -> Result<Option<super::HostedAtt>> {
+        let Some(dir_id) = r.namespace.strip_prefix("dir:") else {
+            return Ok(None);
+        };
+        let (core, dir) = self.hosted_directory(dir_id)?;
+        Ok(Some(
+            self.mint_dir_attestation(core, session, &*dir, true)
+                .await?,
+        ))
+    }
+
+    async fn invalidate_route_attestation(&self, r: &RemoteRoute) {
+        let Some(dir_id) = r.namespace.strip_prefix("dir:") else {
+            return;
+        };
+        let Ok((core, dir)) = self.hosted_directory(dir_id) else {
+            return;
+        };
+        let (root, host_id) = (self.root.clone(), self.host_id.clone());
+        if let Ok(Ok(local_ep)) =
+            tokio::task::spawn_blocking(move || load_local_ep(&root, &host_id)).await
+        {
+            dir.invalidate_attestation(core, local_ep);
+        }
+    }
+
     async fn rpc_across_targets(
         &self,
         r: &RemoteRoute,
         req: &TeamRequest,
-    ) -> Result<(TeamResponse, String)> {
-        let (targets, att, _) = self.resolve_route_targets(r).await?;
+    ) -> Result<(TeamResponse, String, Option<Arc<super::HostedSession>>)> {
+        let (targets, mut att, _) = self.resolve_route_targets(r).await?;
+        let hs = att.as_ref().map(|a| Arc::clone(&a.1));
+        let mut reminted = false;
         let (mut last_resp, mut last_err) = (None, None);
         for (peer, hid) in targets {
-            match self.rpc_checked(&peer, att.clone(), req, false).await {
+            let mut res = self.rpc_checked(&peer, att.clone(), req, false).await;
+            if !reminted
+                && let Some(ref s) = hs
+                && is_rpc_attestation_expired(&res)
+            {
+                reminted = true;
+                att = self.remint_route_attestation(r, s).await?;
+                res = self.rpc_checked(&peer, att.clone(), req, false).await;
+            }
+            match res {
                 Ok((TeamResponse::Error { code, message }, _))
                     if is_retryable_host_refusal(&code) =>
                 {
@@ -1489,12 +1791,12 @@ impl IrohTeamTransport {
                 Ok((TeamResponse::Brief { brief: None }, _)) => {
                     last_resp = Some((TeamResponse::Brief { brief: None }, hid));
                 }
-                Ok((resp, _)) => return Ok((resp, hid)),
+                Ok((resp, _)) => return Ok((resp, hid, hs)),
                 Err(err) => last_err = Some(err),
             }
         }
-        if let Some(resp) = last_resp {
-            return Ok(resp);
+        if let Some((resp, hid)) = last_resp {
+            return Ok((resp, hid, hs));
         }
         Err(last_err.unwrap_or_else(|| anyhow!("No active host found for teammate share")))
     }
@@ -1505,8 +1807,9 @@ impl IrohTeamTransport {
         peer_id: &str,
         from: &str,
         share_id: &str,
-        is_hosted_route: bool,
+        hosted_session: Option<&Arc<super::HostedSession>>,
     ) -> Result<()> {
+        let (is_hosted_route, hosted_session) = (hosted_session.is_some(), hosted_session.cloned());
         let (root, host, core_opt) = (self.root.clone(), self.host_id.clone(), self.core.clone());
         let now = chrono::Utc::now().timestamp_millis();
         let route = RemoteRequestRoute {
@@ -1525,6 +1828,9 @@ impl IrohTeamTransport {
         let rt = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let _g = super::rpcs::lock_share_mutations();
+            hosted_session
+                .as_deref()
+                .map_or(Ok(()), super::HostedSession::ensure_live)?;
             if is_hosted_route && let Some(ref core) = core_opt {
                 super::set_hosted_outbound_fence_durable(&mut core.state.store.lock(), true)?;
                 // Schedule independent expiry/recovery INSIDE the blocking closure right after
@@ -1532,7 +1838,11 @@ impl IrohTeamTransport {
                 schedule_hosted_fence_reconcile_on(core, &rt);
             }
             let mut db = TeamSharingDb::open(&root, &host)?;
-            db.upsert_request_route_durable(&route).inspect_err(|_| {
+            db.upsert_hosted_request_route_durable(
+                &route,
+                hosted_session.as_deref().and_then(|s| s.owner()),
+            )
+            .inspect_err(|_| {
                 if is_hosted_route && let Some(ref core) = core_opt {
                     super::lower_hosted_fence_if_idle(core, &db, now);
                 }
@@ -1574,6 +1884,7 @@ impl IrohTeamTransport {
         r: &RemoteRoute,
         serving_host: &str,
         rec: &super::ExternalThreadRecords,
+        hosted: Option<&Arc<super::HostedSession>>,
     ) {
         let Some(docs) = rec.records.get("artifacts").and_then(Value::as_array) else {
             return;
@@ -1606,7 +1917,13 @@ impl IrohTeamTransport {
             return;
         }
         if !ns.starts_with("oss:") {
-            let _ = save_remote_routes(&self.root, &self.host_id, brief_routes).await;
+            if let Some(s) = hosted.cloned() {
+                let _ = with_team_db_mut(&self.root, &self.host_id, move |db| {
+                    s.ensure_live()?;
+                    db.upsert_remote_routes_batch(&brief_routes)
+                })
+                .await;
+            }
             return;
         }
         let (root, host, owner) = (self.root.clone(), self.host_id.clone(), r.owner_id.clone());
@@ -1640,11 +1957,11 @@ impl ExternalTeamTransport for IrohTeamTransport {
                 before,
                 min_share_set_version: min_ver,
             };
-            let (resp, serving_host) = self.rpc_across_targets(r, &req).await?;
+            let (resp, serving_host, hosted) = self.rpc_across_targets(r, &req).await?;
             match resp {
                 TeamResponse::Thread(resp) => {
                     if let ExternalReadThreadResponse::Records(ref rec) = resp {
-                        self.cache_discovered_brief_routes(r, &serving_host, rec)
+                        self.cache_discovered_brief_routes(r, &serving_host, rec, hosted.as_ref())
                             .await;
                     }
                     Ok(resp)
@@ -1682,9 +1999,11 @@ impl ExternalTeamTransport for IrohTeamTransport {
         text: &'a str,
     ) -> ExtFut<'a, Value> {
         Box::pin(async move {
-            let (targets, att, min_ver) = self.resolve_route_targets(r).await?;
+            let (targets, mut att, min_ver) = self.resolve_route_targets(r).await?;
+            let hosted_session = att.as_ref().map(|a| Arc::clone(&a.1));
+            let mut reminted = false;
             let is_request = kind == ExternalContextKind::Request;
-            let is_hosted_route = r.namespace.starts_with("dir:");
+            let is_hosted_route = hosted_session.is_some();
             let req = TeamRequest::WarpSend {
                 share_id: r.root_share_id.clone(),
                 thread_id: r.object_id.clone(),
@@ -1696,32 +2015,196 @@ impl ExternalTeamTransport for IrohTeamTransport {
             };
             let mut last_err = None;
             for (cand, _) in targets {
-                let mut lease = self.acquire_lease()?;
-                match self.connect_target(&cand, att.clone(), &mut lease).await {
+                let cand_ep: EndpointId = match cand.peer_id.parse() {
+                    Ok(ep) => ep,
+                    Err(_) => {
+                        last_err = Some(anyhow!("Invalid peer endpoint ID"));
+                        continue;
+                    }
+                };
+                let key = (cand_ep, att.is_some());
+                let mut lease = self.acquire_lease(hosted_session.as_ref())?;
+                let mut conn_res = self.connect_target(&cand, att.clone(), &mut lease).await;
+                if !reminted
+                    && let Some(ref s) = hosted_session
+                    && conn_res.as_ref().is_err_and(is_attestation_expired_err)
+                {
+                    reminted = true;
+                    att = self.remint_route_attestation(r, s).await?;
+                    conn_res = self.connect_target(&cand, att.clone(), &mut lease).await;
+                }
+                let mut conn = match conn_res {
                     Ok((_, _, false)) if is_request => {
                         last_err = Some(anyhow!("{NO_REPLY_ERR}"));
                         continue;
                     }
-                    Ok(_) => drop(lease),
+                    Ok((conn, _, _)) => {
+                        drop(lease);
+                        conn
+                    }
                     Err(err) => {
                         last_err = Some(err);
                         continue;
                     }
-                }
+                };
                 if is_request {
                     self.save_pending_request_route(
                         req_id,
                         &cand.peer_id,
                         from,
                         &r.root_share_id,
-                        is_hosted_route,
+                        hosted_session.as_ref(),
                     )
                     .await?;
                 }
-                match self
-                    .rpc_checked(&cand, att.clone(), &req, is_request)
-                    .await?
+                let mut lease = match self.acquire_lease(hosted_session.as_ref()) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        if is_request {
+                            self.cleanup_rejected_request_route(req_id, is_hosted_route)
+                                .await;
+                        }
+                        return Err(err);
+                    }
+                };
+                // If `conn` closed during `save_pending_request_route` BEFORE writing any byte of
+                // `WarpSend`, clean up and reconnect cleanly (preserving single-retry on expiry).
+                if conn.close_reason().is_some() {
+                    self.evict_if_same(key, &conn);
+                    if is_request {
+                        self.cleanup_rejected_request_route(req_id, is_hosted_route)
+                            .await;
+                    }
+                    let mut reconn = self.connect_target(&cand, att.clone(), &mut lease).await;
+                    if !reminted
+                        && let Some(ref s) = hosted_session
+                        && reconn.as_ref().is_err_and(is_attestation_expired_err)
+                    {
+                        reminted = true;
+                        att = self.remint_route_attestation(r, s).await?;
+                        reconn = self.connect_target(&cand, att.clone(), &mut lease).await;
+                    }
+                    match reconn {
+                        Ok((_, _, false)) if is_request => {
+                            last_err = Some(anyhow!("{NO_REPLY_ERR}"));
+                            continue;
+                        }
+                        Ok((fresh, _, _)) => {
+                            conn = fresh;
+                            if is_request {
+                                self.save_pending_request_route(
+                                    req_id,
+                                    &cand.peer_id,
+                                    from,
+                                    &r.root_share_id,
+                                    hosted_session.as_ref(),
+                                )
+                                .await?;
+                            }
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                    }
+                }
+                let retry_allowed = self.retry_allowed(&cand_ep, hosted_session.as_ref());
+                let mut rpc_res = match exchange_with_lease(&conn, &req, &mut lease).await {
+                    Ok(resp) => {
+                        if matches!(
+                            &resp,
+                            TeamResponse::Error { code, .. } if code == "attestation_expired"
+                        ) {
+                            self.evict_if_same(key, &conn);
+                        } else if let Some(e) = self.pool.lock().conns.get_mut(&key) {
+                            e.last_used = Instant::now();
+                        }
+                        (resp, false)
+                    }
+                    Err(_) if retry_allowed => {
+                        self.evict_if_same(key, &conn);
+                        let (fresh, _, fresh_replies) =
+                            match self.connect_target(&cand, att.clone(), &mut lease).await {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    if att.is_some() && is_attestation_expired_err(&err) {
+                                        self.invalidate_route_attestation(r).await;
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                        ensure!(!is_request || fresh_replies, "{NO_REPLY_ERR}");
+                        let resp = exchange_with_lease(&fresh, &req, &mut lease).await?;
+                        if matches!(
+                            &resp,
+                            TeamResponse::Error { code, .. } if code == "attestation_expired"
+                        ) {
+                            self.evict_if_same(key, &fresh);
+                            if att.is_some() {
+                                self.invalidate_route_attestation(r).await;
+                            }
+                        } else if let Some(e) = self.pool.lock().conns.get_mut(&key) {
+                            e.last_used = Instant::now();
+                        }
+                        (resp, true)
+                    }
+                    Err(err) => {
+                        self.evict_if_same(key, &conn);
+                        return Err(err);
+                    }
+                };
+                // On a guaranteed pre-acceptance `attestation_expired` refusal (`retried == false`),
+                // clean up the pending route, invalidate + re-mint ONCE, reconnect, and retry ONCE.
+                if !reminted
+                    && let Some(ref s) = hosted_session
+                    && matches!(
+                        &rpc_res,
+                        (TeamResponse::Error { code, .. }, false) if code == "attestation_expired"
+                    )
                 {
+                    if is_request {
+                        self.cleanup_rejected_request_route(req_id, is_hosted_route)
+                            .await;
+                    }
+                    reminted = true;
+                    att = self.remint_route_attestation(r, s).await?;
+                    let mut retry_lease = self.acquire_lease(hosted_session.as_ref())?;
+                    let fresh_conn = match self
+                        .connect_target(&cand, att.clone(), &mut retry_lease)
+                        .await
+                    {
+                        Ok((_, _, false)) if is_request => {
+                            last_err = Some(anyhow!("{NO_REPLY_ERR}"));
+                            continue;
+                        }
+                        Ok((fresh, _, _)) => fresh,
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                    };
+                    if is_request {
+                        self.save_pending_request_route(
+                            req_id,
+                            &cand.peer_id,
+                            from,
+                            &r.root_share_id,
+                            hosted_session.as_ref(),
+                        )
+                        .await?;
+                    }
+                    let resp = exchange_with_lease(&fresh_conn, &req, &mut retry_lease).await?;
+                    if matches!(
+                        &resp,
+                        TeamResponse::Error { code, .. } if code == "attestation_expired"
+                    ) {
+                        self.evict_if_same(key, &fresh_conn);
+                    } else if let Some(e) = self.pool.lock().conns.get_mut(&key) {
+                        e.last_used = Instant::now();
+                    }
+                    rpc_res = (resp, false);
+                }
+                match rpc_res {
                     (
                         TeamResponse::WarpSent {
                             request_id,
@@ -1764,6 +2247,25 @@ pub struct HostedShareDiscovery {
     pub threads: Vec<ExternalThreadSummary>,
     pub truncated: bool,
     pub errors: Vec<String>,
+}
+
+fn fresher_or_higher_rank(
+    cand: &ExternalThreadSummary,
+    cand_rank: usize,
+    cur: &ExternalThreadSummary,
+    cur_rank: usize,
+) -> bool {
+    let parse_ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+    };
+    match (parse_ts(&cand.updated_at), parse_ts(&cur.updated_at)) {
+        (Some(a), Some(b)) if a != b => a > b,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => cand_rank < cur_rank,
+    }
 }
 
 fn is_pre_acceptance_refusal(code: &str) -> bool {
@@ -1834,16 +2336,20 @@ pub(crate) async fn sync_hosted_directory_routes(
     namespace: String,
     shares: &[DirectoryShare],
 ) -> Result<()> {
-    sync_hosted_directory_routes_for_owner(root, host, namespace, None, shares).await
+    let s = super::HostedSession::new_for_test(root.to_path_buf());
+    sync_hosted_directory_routes_for_session(root, host, &s, namespace, None, shares).await
 }
 
-pub(crate) async fn sync_hosted_directory_routes_for_owner(
+pub(crate) async fn sync_hosted_directory_routes_for_session(
     root: &Path,
     host: &str,
+    session: &Arc<super::HostedSession>,
     namespace: String,
     owner_check: Option<Option<String>>,
     shares: &[DirectoryShare],
 ) -> Result<()> {
+    session.ensure_live()?;
+    let session = Arc::clone(session);
     let now = chrono::Utc::now().timestamp_millis();
     let exp = now.saturating_add(ROUTE_LEASE_MS);
     let mut active_shares = Vec::with_capacity(shares.len());
@@ -1855,6 +2361,7 @@ pub(crate) async fn sync_hosted_directory_routes_for_owner(
         routes.push(hosted_share_root_route(s, &namespace, exp));
     }
     with_team_db_mut(root, host, move |db| {
+        session.ensure_live()?;
         db.sync_hosted_directory_routes_for_owner(
             &namespace,
             owner_check.as_ref().map(Option::as_deref),
@@ -1866,6 +2373,7 @@ pub(crate) async fn sync_hosted_directory_routes_for_owner(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn save_remote_routes(
     root: &Path,
     host: &str,
@@ -1902,12 +2410,19 @@ pub(crate) fn evict_peer_in_all_transports(root: &Path, peer: &EndpointId) {
         .remove(&(root.to_path_buf(), oss_namespace(&peer.to_string())));
 }
 
+pub(crate) fn evict_hosted_session_for_root(root: &Path, session: &super::HostedSession) {
+    for_root(root, |t| t.evict_hosted_session(session));
+    HOSTED_PEER_RELAYS.lock().remove(root);
+    OUTBOX.lock().last_attest_refresh.remove(root);
+}
+
 pub(crate) fn clear_outbound_pool(root: &Path) {
     for_root(root, |t| t.clear());
     HOSTED_PEER_RELAYS.lock().remove(root);
     PEER_GRANT_APPLIED.lock().retain(|(r, _), _| r != root);
     let stops: Vec<_> = {
         let mut g = OUTBOX.lock();
+        g.last_attest_refresh.remove(root);
         let keys: Vec<_> = g
             .workers
             .keys()
@@ -2005,7 +2520,19 @@ pub(crate) fn lock_outbox_db() -> parking_lot::MutexGuard<'static, ()> {
     OUTBOX_DB_LOCK.lock()
 }
 
+pub(crate) fn ack_outbox_replies(root: &Path, ids: &[String]) {
+    if !ids.is_empty() {
+        let _g = lock_outbox_db();
+        if let Ok(Some(mut db)) = TeamSharingDb::open_if_exists(root) {
+            for id in ids {
+                let _ = db.ack_reply(id);
+            }
+        }
+    }
+}
+
 pub(crate) fn enqueue_settled_external_replies(root: &Path, settled: &[SettledEntry]) {
+    // Exit 4 (post-commit enqueue): verify provenance via `hosted_settlement_may_proceed`.
     let mut host = None;
     let mut replies = Vec::new();
     for e in settled.iter().filter(|e| e.expects_external_reply) {
@@ -2019,6 +2546,13 @@ pub(crate) fn enqueue_settled_external_replies(root: &Path, settled: &[SettledEn
         } = &e.caller
             && !request_id.is_empty()
         {
+            if (email.is_some() || *verified_org)
+                && !super::hosted_root_may_proceed(root, |s| {
+                    s.is_live() && e.hosted_owner.as_deref() == s.owner()
+                })
+            {
+                continue;
+            }
             host.get_or_insert(e.host.as_str());
             replies.push(crate::delegation::UndeliveredExternalReply {
                 local_request_id: e.request_id.clone(),
@@ -2067,15 +2601,17 @@ impl ReplyCaller {
     }
 }
 
-struct OutboxPayload {
-    ext_id: String,
-    share_id: String,
-    thread_id: String,
-    caller: ReplyCaller,
-    payload: Value,
+#[derive(Clone)]
+pub(super) struct OutboxPayload {
+    pub(super) local_id: String,
+    pub(super) ext_id: String,
+    pub(super) share_id: String,
+    pub(super) thread_id: String,
+    pub(super) caller: ReplyCaller,
+    pub(super) payload: Value,
 }
 
-fn parse_outbox_payload(raw: &str) -> Option<OutboxPayload> {
+pub(super) fn parse_outbox_payload(local_id: &str, raw: &str) -> Option<OutboxPayload> {
     let mut v = serde_json::from_str::<Value>(raw).ok()?;
     let (ext_id, share_id, thread_id) = (
         v["externalRequestId"].as_str()?.to_owned(),
@@ -2095,6 +2631,7 @@ fn parse_outbox_payload(raw: &str) -> Option<OutboxPayload> {
             .unwrap_or(false),
     };
     Some(OutboxPayload {
+        local_id: local_id.to_owned(),
         ext_id,
         share_id,
         thread_id,
@@ -2103,19 +2640,30 @@ fn parse_outbox_payload(raw: &str) -> Option<OutboxPayload> {
     })
 }
 
+fn outbox_may_proceed(
+    st: &crate::store::Store,
+    msg: &OutboxPayload,
+    session: Option<&super::HostedSession>,
+) -> Result<bool> {
+    if let Some(s) = session
+        && (msg.local_id.is_empty() || !super::hosted_may_proceed(st, &msg.local_id, s)?)
+    {
+        return Ok(false);
+    }
+    Ok(msg.local_id.is_empty() || st.external_reply_deliverable(&msg.thread_id, &msg.local_id)?)
+}
+
 pub(super) async fn reply_still_authorized_async(
     c: &Core,
     peer_id: &str,
-    caller: &ReplyCaller,
-    share_id: &str,
-    thread_id: &str,
+    msg: &OutboxPayload,
+    hosted_session: Option<&Arc<super::HostedSession>>,
 ) -> Result<bool> {
-    let (core, peer_id, caller, share_id, thread_id) = (
+    let (core, peer_id, msg, hosted_session) = (
         c.clone(),
         peer_id.to_owned(),
-        caller.clone(),
-        share_id.to_owned(),
-        thread_id.to_owned(),
+        msg.clone(),
+        hosted_session.cloned(),
     );
     tokio::task::spawn_blocking(move || {
         let Ok(ep) = peer_id.parse::<EndpointId>() else {
@@ -2125,7 +2673,7 @@ pub(super) async fn reply_still_authorized_async(
         if !sharing_enabled(&core) {
             return Ok(false);
         }
-        let is_hosted = caller.is_hosted();
+        let is_hosted = msg.caller.is_hosted();
         let Some(db) = TeamSharingDb::open_if_exists_read_only(&core.state.root)? else {
             return Ok(false);
         };
@@ -2137,12 +2685,12 @@ pub(super) async fn reply_still_authorized_async(
                 if sub.is_none() {
                     bail!("Hosted directory session unavailable");
                 }
-                if let Some(msg) = db.directory_owner_block_reason(sub.as_deref())? {
-                    bail!("{msg}");
+                if let Some(err) = db.directory_owner_block_reason(sub.as_deref())? {
+                    bail!("{err}");
                 }
             }
-            if let Some(msg) = db.directory_policy_freshness_error()? {
-                bail!("{msg}");
+            if let Some(err) = db.directory_policy_freshness_error()? {
+                bail!("{err}");
             }
         }
         if !is_hosted && !is_known_peer_in_memory(&core.state.root, &core.state.host, &ep) {
@@ -2150,15 +2698,24 @@ pub(super) async fn reply_still_authorized_async(
         }
         let ext_caller = ExternalCallerIdentity {
             peer_id,
-            email: caller.email,
-            company_domain: caller.company_domain,
-            verified_org: caller.verified_org,
+            email: msg.caller.email.clone(),
+            company_domain: msg.caller.company_domain.clone(),
+            verified_org: msg.caller.verified_org,
         };
         let st = core.state.reader.lock();
+        if hosted_session.as_deref().is_some_and(|s| !s.is_live()) {
+            bail!("Hosted session ended");
+        }
+        if !outbox_may_proceed(&st, &msg, hosted_session.as_deref())? {
+            if hosted_session.as_deref().is_some_and(|s| !s.is_live()) {
+                bail!("Hosted session ended");
+            }
+            return Ok(false);
+        }
         let req = ShareAccessRequest {
             caller: &ext_caller,
-            share_id: &share_id,
-            target_thread_id: &thread_id,
+            share_id: &msg.share_id,
+            target_thread_id: &msg.thread_id,
             mode: ExternalAccessMode::Read,
             min_share_set_version: None,
         };
@@ -2209,45 +2766,59 @@ async fn finish_outbox_entry(
     .context("joining outbox entry update")?
 }
 
-type FlushAttCache = Option<(Option<Option<String>>, Option<String>)>;
+#[derive(Default)]
+pub(super) struct FlushAttState {
+    cached: Option<(Arc<super::HostedSession>, Option<String>)>,
+    refreshed: bool,
+}
 
-async fn deliver_hosted_outbox_entry(
+pub(super) async fn deliver_hosted_outbox_entry(
     c: &Core,
     transport: &IrohTeamTransport,
-    hosted_on: bool,
+    session: &Arc<super::HostedSession>,
     local_ep: Option<EndpointId>,
-    flush_att: &mut FlushAttCache,
+    flush_att: &mut FlushAttState,
     peer_id: &str,
     msg: OutboxPayload,
 ) -> DeliverOutcome {
     if !sharing_enabled(c) {
         return DeliverOutcome::PermanentReject;
     }
-    if !hosted_on {
+    if !session.is_live() {
+        flush_att.cached = None;
         return DeliverOutcome::TransientError;
     }
-    let cur_owner = super::hosted_owner_check(c);
-    if matches!(cur_owner, Some(None)) {
-        *flush_att = None;
-        return DeliverOutcome::TransientError;
+    match outbox_may_proceed(&c.state.reader.lock(), &msg, Some(session)) {
+        Ok(true) => {}
+        Ok(false) if !session.is_live() => {
+            flush_att.cached = None;
+            return DeliverOutcome::TransientError;
+        }
+        Ok(false) => return DeliverOutcome::PermanentReject,
+        Err(_) => return DeliverOutcome::TransientError,
     }
     let Ok(target_ep) = peer_id.parse::<EndpointId>() else {
         return DeliverOutcome::PermanentReject;
     };
-    if flush_att.as_ref().is_none_or(|(o, _)| o != &cur_owner) {
+    if flush_att
+        .cached
+        .as_ref()
+        .is_none_or(|(s, _)| !s.is_live() || !Arc::ptr_eq(s, session))
+    {
         let minted = match local_ep {
-            Some(ep) => mint_hosted_attestation(c, ep).await,
+            Some(ep) => mint_hosted_attestation(c, session, ep).await,
             None => None,
         };
-        if super::hosted_owner_check(c) != cur_owner {
-            *flush_att = None;
+        if !session.is_live() {
+            flush_att.cached = None;
             return DeliverOutcome::TransientError;
         }
-        *flush_att = Some((cur_owner, minted));
+        flush_att.cached = Some((Arc::clone(session), minted));
     }
-    let Some(att) = flush_att.as_ref().and_then(|(_, o)| o.clone()) else {
+    let Some(tok) = flush_att.cached.as_ref().and_then(|(_, t)| t.clone()) else {
         return DeliverOutcome::TransientError;
     };
+    let att = (tok, Arc::clone(session));
     let relays = super::iroh_protocol::filter_trusted_hosted_relays(
         c,
         hosted_peer_relays_async(&c.state.root, target_ep).await,
@@ -2267,9 +2838,34 @@ async fn deliver_hosted_outbox_entry(
         addrs,
         added_at_ms: 0,
     };
-    transport
+    match transport
         .deliver_result_outcome(c, &peer, Some(att), msg)
         .await
+    {
+        DeliverOutcome::AttestationExpired => {
+            let allow_refresh = !flush_att.refreshed && {
+                let mut g = OUTBOX.lock();
+                let ready = g
+                    .last_attest_refresh
+                    .get(&c.state.root)
+                    .is_none_or(|last| last.elapsed() >= OUTBOX_ATTEST_REFRESH_COOLDOWN);
+                if ready {
+                    g.last_attest_refresh
+                        .insert(c.state.root.clone(), Instant::now());
+                }
+                ready
+            };
+            if allow_refresh {
+                flush_att.refreshed = true;
+                flush_att.cached = None;
+                if let Some(ep) = local_ep {
+                    invalidate_hosted_attestation(c, ep);
+                }
+            }
+            DeliverOutcome::TransientError
+        }
+        other => other,
+    }
 }
 
 pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) -> Result<usize> {
@@ -2333,30 +2929,36 @@ pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) ->
     .context("reading team_reply_outbox")??;
 
     let (mut delivered, mut finish_err) = (0, None);
-    // Mint local hosted attestation at most once per flush across all hosted due entries.
-    let mut flush_att: FlushAttCache = None;
+    // Mint local hosted attestation once per flush (with at most one bounded refresh on expiry).
+    let mut flush_att = FlushAttState::default();
     for entry in due {
-        let hosted_on = c.state.config.lock().team_sharing.hosted_directory_enabled;
         let outcome = match (
             now <= entry.deadline_ms,
-            parse_outbox_payload(&entry.payload_json),
+            parse_outbox_payload(&entry.request_id, &entry.payload_json),
         ) {
             (true, Some(msg)) if !msg.caller.is_hosted() => match peers.find(&entry.peer_id) {
                 Some(p) => transport.deliver_result_outcome(c, p, None, msg).await,
                 None => DeliverOutcome::PermanentReject,
             },
-            (true, Some(msg)) => {
-                deliver_hosted_outbox_entry(
-                    c,
-                    transport,
-                    hosted_on,
-                    local_ep,
-                    &mut flush_att,
-                    &entry.peer_id,
-                    msg,
-                )
-                .await
-            }
+            (true, Some(msg)) => match super::sync_hosted_session(c) {
+                Some(s) => {
+                    deliver_hosted_outbox_entry(
+                        c,
+                        transport,
+                        &s,
+                        local_ep,
+                        &mut flush_att,
+                        &entry.peer_id,
+                        msg,
+                    )
+                    .await
+                }
+                None if !sharing_enabled(c) => DeliverOutcome::PermanentReject,
+                None => {
+                    flush_att.cached = None;
+                    DeliverOutcome::TransientError
+                }
+            },
             _ => DeliverOutcome::PermanentReject,
         };
         let done = matches!(
@@ -2403,31 +3005,61 @@ type FenceReaperMap = HashMap<PathBuf, (Arc<Notify>, bool)>;
 static HOSTED_FENCE_REAPER: LazyLock<Mutex<FenceReaperMap>> = LazyLock::new(Default::default);
 
 async fn reconcile_hosted_outbound_fence(core: &Core) -> FenceReconcile {
-    let core = core.clone();
-    tokio::task::spawn_blocking(move || {
+    const EXPIRED_MSG: &str =
+        "The teammate's computer never replied to this request; you can send it again.";
+    let c = core.clone();
+    let (res, emitted) = tokio::task::spawn_blocking(move || {
         let _g = super::rpcs::lock_share_mutations();
-        let now = chrono::Utc::now().timestamp_millis();
-        let next_dl = match TeamSharingDb::open_if_exists(&core.state.root) {
-            Ok(Some(mut db)) => match db.prune_expired_pending_hosted_routes(now) {
-                Ok(dl) => dl,
-                Err(_) => return FenceReconcile::RetrySoon,
-            },
-            Ok(None) => None,
-            Err(_) => return FenceReconcile::RetrySoon,
-        };
-        match next_dl {
-            Some(dl) => FenceReconcile::WaitUntil(Duration::from_millis((dl - now).max(1) as u64)),
-            None => {
-                match super::set_hosted_outbound_fence_durable(&mut core.state.store.lock(), false)
-                {
-                    Ok(()) => FenceReconcile::Idle,
-                    Err(_) => FenceReconcile::RetrySoon,
+        let (now, mut emitted) = (chrono::Utc::now().timestamp_millis(), Vec::new());
+        let mut step = || -> Result<FenceReconcile> {
+            let next_dl = match TeamSharingDb::open_if_exists(&c.state.root)? {
+                Some(mut db) => {
+                    for rt in db.expired_pending_hosted_routes(now)? {
+                        let raw = json!({"requestId": rt.request_id, "expired": true, "message": EXPIRED_MSG}).to_string();
+                        let ev = external_reply_peer_event(
+                            format!("team-reply-expired:{}", rt.request_id),
+                            &rt.peer_id,
+                            &rt.share_id,
+                            &rt.request_id,
+                            PeerKind::Failure,
+                            &raw,
+                        );
+                        let ins = c.state.store.lock().with_durable_commit(|st| {
+                            ensure!(
+                                st.find_thread(&rt.caller_thread_id)?.is_some(),
+                                crate::store::Deleted(rt.caller_thread_id.clone())
+                            );
+                            st.insert_peer_event(&rt.caller_thread_id, &ev.from, &ev)
+                        });
+                        match ins {
+                            Ok(()) => emitted.push((rt.caller_thread_id, ev)),
+                            Err(e) if e.is::<crate::store::Deleted>() => {}
+                            Err(e) => return Err(e),
+                        }
+                        db.delete_request_route(&rt.request_id)?;
+                    }
+                    db.next_pending_hosted_route_deadline()?
+                }
+                None => None,
+            };
+            match next_dl {
+                Some(dl) => Ok(FenceReconcile::WaitUntil(Duration::from_millis(
+                    (dl - now).max(1) as u64,
+                ))),
+                None => {
+                    super::set_hosted_outbound_fence_durable(&mut c.state.store.lock(), false)?;
+                    Ok(FenceReconcile::Idle)
                 }
             }
-        }
+        };
+        (step().unwrap_or(FenceReconcile::RetrySoon), emitted)
     })
     .await
-    .unwrap_or(FenceReconcile::RetrySoon)
+    .unwrap_or_else(|_| (FenceReconcile::RetrySoon, Vec::new()));
+    for (recipient, ev) in emitted {
+        let _ = super::iroh_protocol::emit_and_wake_peer(core, &recipient, Some(ev), true);
+    }
+    res
 }
 
 pub(crate) fn wake_hosted_fence_reaper(root: &Path) {

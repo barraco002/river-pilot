@@ -60,6 +60,31 @@ export function scriptName(from: string): string | undefined {
   return from.startsWith(prefix) ? `Script ${from.slice(prefix.length)}` : undefined;
 }
 
+/** Prefix stamped on peer events and requests from an external teammate's daemon; never a local thread id. */
+export const EXTERNAL_SENDER_PREFIX = 'external:';
+
+/** The peer identifier carried by an `external:<peer>` sender, or undefined for non-external senders. */
+export function externalPeerId(from: string): string | undefined {
+  return from.startsWith(EXTERNAL_SENDER_PREFIX)
+    ? from.slice(EXTERNAL_SENDER_PREFIX.length).trim()
+    : undefined;
+}
+
+/**
+ * How a row names an external teammate sender (`external:<peer>`), or undefined
+ * when the sender is not external. Long opaque peer IDs (such as 64-character
+ * hex endpoint IDs) are shortened for readability while keeping short IDs and
+ * human-readable identifiers (such as emails) intact.
+ */
+export function externalSenderName(from: string): string | undefined {
+  const peer = externalPeerId(from);
+  if (peer === undefined) return undefined;
+  if (!peer) return 'Teammate';
+  const display =
+    !peer.includes('@') && !/\s/.test(peer) && peer.length > 16 ? `${peer.slice(0, 8)}…` : peer;
+  return `Teammate (${display})`;
+}
+
 const peerKindLabel: Record<PeerKind, string> = {
   message: 'message',
   progress: 'progress',

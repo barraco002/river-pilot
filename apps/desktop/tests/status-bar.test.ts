@@ -101,7 +101,6 @@ describe('update channel badge', () => {
           updates: {
             status: updateStatus,
             setOpen: () => {},
-            checksEnded: 0,
             failure: { shown: null, dismiss: () => {} },
             phase: 'idle',
             saving: false,

@@ -146,7 +146,12 @@ export function isSafeHttpUrl(raw: string | undefined | null): raw is string {
   if (!raw) return false;
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    // A link that carries a name or password is never drawn as one.
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }

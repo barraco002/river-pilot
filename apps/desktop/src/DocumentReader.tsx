@@ -9,7 +9,7 @@ import { Markdown } from './Markdown';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { saveReaderAsBrief, useReaderDocument, useReaderSaving } from './readerStore';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
-import { ThreadReference } from './ThreadReference';
+import { PeerSender } from './PeerMessage';
 import { Timestamp } from './Timestamp';
 
 /**
@@ -100,7 +100,7 @@ export const DocumentReader = memo(function DocumentReader({
           {shownRecipient && (
             <span className="reader-header-recipient">
               <span aria-hidden="true">→</span>
-              <ThreadReference id={shownRecipient} />
+              <PeerSender id={shownRecipient} />
             </span>
           )}
           {shownAt && (

@@ -1372,6 +1372,7 @@ pub(crate) async fn dispatch_with_receipt(
                             .map(|rid| (id.clone(), rid))
                             .into_iter()
                             .collect(),
+                        ..Default::default()
                     };
                     (store.thread(&id)?, revoked)
                 } else {
@@ -1422,6 +1423,7 @@ pub(crate) async fn dispatch_with_receipt(
                             .map(|rid| (id.clone(), rid))
                             .into_iter()
                             .collect(),
+                        ..Default::default()
                     };
                     (store.thread(&id)?, revoked)
                 } else {
@@ -1433,7 +1435,7 @@ pub(crate) async fn dispatch_with_receipt(
             };
             if enabled && crate::artifact_shares::is_thread_blocked_for_sharing(&thread) {
                 crate::artifact_shares::revoke_thread_shares(core, &id)?;
-                if let Err(error) = crate::team_sharing::on_thread_blocked(&core.state.root, &id) {
+                if let Err(error) = crate::team_sharing::on_thread_blocked(core, &id) {
                     tracing::warn!(
                         thread = %id,
                         error = %format!("{error:#}"),
@@ -1647,8 +1649,7 @@ pub(crate) async fn dispatch_with_receipt(
                 let threads = store
                     .with_journal_actor(actor.journal_actor(), |store| store.delete_warp(&warp))?;
                 let stop_external =
-                    match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, &warp)
-                    {
+                    match crate::team_sharing::on_warp_deleted(core, &mut store, &warp) {
                         Ok(rev) => rev,
                         Err(error) => {
                             tracing::warn!(
@@ -2961,10 +2962,13 @@ pub(crate) async fn send(
         state.agent.send(core, &thread, turn, epoch)
     }
     .await;
-    if matches!(started, Ok(false)) {
-        // This delivery marked the thread Running before it saw the Kill or
-        // Stop; put back what that left.
-        let status = if state.agent.kill_epoch(id) != epoch {
+    let refused = started
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::agent::ExternalTurnRefused>());
+    if refused || matches!(started, Ok(false)) {
+        // This delivery marked the thread Running before it saw the Kill,
+        // Stop, or hosted-session refusal; put back what that left.
+        let status = if !refused && state.agent.kill_epoch(id) != epoch {
             Status::Killed
         } else {
             Status::Idle
@@ -2980,7 +2984,11 @@ pub(crate) async fn send(
                 },
             );
         }
-        return Ok(DeliveryOutcome::Killed);
+        return Ok(if refused {
+            DeliveryOutcome::Refused
+        } else {
+            DeliveryOutcome::Killed
+        });
     }
     if started.is_err() && state.agent.shutting_down() {
         return Ok(DeliveryOutcome::Killed);
@@ -3281,15 +3289,19 @@ fn resume_stopped(
             None
         } else if recovers {
             store.mark_interrupted_for_recovery(&id)?;
-            let (message, mut alerts) =
-                store.enqueue_resume(&id, uuid::Uuid::new_v4().to_string())?;
-            // One already being sent, or delivered, is that recovery.
-            let underway = message.state == queue::QueueState::Sending
-                || store.queued_message(&id, &message.id).is_err();
-            for item in &mut alerts {
-                store.set_item_seq(item)?;
+            if let Some((message, mut alerts)) =
+                store.enqueue_resume_checked(&id, uuid::Uuid::new_v4().to_string())?
+            {
+                // One already being sent, or delivered, is that recovery.
+                let underway = message.state == queue::QueueState::Sending
+                    || store.queued_message(&id, &message.id).is_err();
+                for item in &mut alerts {
+                    store.set_item_seq(item)?;
+                }
+                Some((message.id, underway, alerts))
+            } else {
+                None
             }
-            Some((message.id, underway, alerts))
         } else {
             None
         }

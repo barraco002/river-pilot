@@ -76,6 +76,8 @@ type Rev = Result<RevokedExternalTurns>;
 type MutOut<T> = Result<(T, i64, RevokedExternalTurns, bool)>;
 pub(crate) const SHARE_REQ_SQL: &str = "SELECT thread_id,id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND json_extract(body,'$.state')!='completed' AND json_extract(body,'$.caller.shareId')=?1 UNION SELECT thread_id,id FROM requests WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired') AND json_extract(body,'$.externalTeamCaller.shareId')=?1";
 const PEER_REQ_SQL: &str = "SELECT thread_id,id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND json_extract(body,'$.state')!='completed' AND json_extract(body,'$.caller.peerId')=?1 UNION SELECT thread_id,id FROM requests WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired') AND json_extract(body,'$.externalTeamCaller.peerId')=?1";
+const HOSTED_REQ_SQL: &str = "SELECT thread_id,id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND json_extract(body,'$.state')!='completed' AND (json_extract(body,'$.caller.email') IS NOT NULL OR json_extract(body,'$.caller.verifiedOrg')=1) UNION SELECT r.thread_id,r.id FROM requests r WHERE json_extract(r.body,'$.externalTeamCaller') IS NOT NULL AND (json_extract(r.body,'$.externalTeamCaller.email') IS NOT NULL OR json_extract(r.body,'$.externalTeamCaller.verifiedOrg')=1) AND (COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired','canceled') OR EXISTS(SELECT 1 FROM threads t WHERE t.id=r.thread_id AND json_extract(t.body,'$.requestId')=r.id AND json_extract(t.body,'$.status') IN ('running','waiting','delegating','disconnected','failed')))";
+const ENDED_UNDELIV_SQL: &str = "SELECT id FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND json_extract(body,'$.externalTeamCaller') IS NOT NULL AND (json_extract(body,'$.externalTeamCaller.email') IS NOT NULL OR json_extract(body,'$.externalTeamCaller.verifiedOrg')=1) AND (?1 IS NULL OR json_extract(body,'$.hostedOwner')=?1)";
 
 struct JoinLeaseDrop {
     lease: Option<super::peers_config::PairJoinGuard>,
@@ -137,49 +139,112 @@ pub(crate) fn validate_target(st: &Store, w: OptS<'_>, t: Target<'_>) -> Result<
     Ok((t.id, t.title))
 }
 pub(crate) fn cancel_reqs(st: &mut Store, sid: &str, sh: Option<&TeamShare>) -> Rev {
-    cancel_reqs_sql(st, SHARE_REQ_SQL, sid, sh)
+    cancel_reqs_sql(st, SHARE_REQ_SQL, Some(sid), sh, None)
 }
-fn cancel_peer_reqs(st: &mut Store, pid: &str) -> Rev {
-    cancel_reqs_sql(st, PEER_REQ_SQL, pid, None)
-}
-fn cancel_reqs_sql(st: &mut Store, sql: &str, key: &str, sh: Option<&TeamShare>) -> Rev {
+pub(crate) fn cancel_reqs_for_ids(st: &mut Store, ids: &[String], sh: Option<&TeamShare>) -> Rev {
     let mut rev = RevokedExternalTurns::default();
-    let pairs: Vec<(String, String)> = st
-        .conn
-        .prepare(sql)?
-        .query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (tid, rid) in pairs {
-        let Some(m) = st.external_team_caller_for_request(&tid, &rid)? else {
-            continue;
-        };
-        let th = st.find_thread(&tid)?;
-        let ok = sh.is_some_and(|sh| {
-            let id = ExternalCallerIdentity::from_stored_caller(&m.caller);
-            let wr = sh.permission == SharePermission::Write && !sh.writes_paused;
-            let ok_t = |t: &Thread| {
-                !t.delegate
-                    && st.owns(t)
-                    && t.moved_to.is_none()
-                    && share_covers_thread(sh, t)
-                    && preflight_share_thread_with_store(st, t).is_ok()
-            };
-            wr && share_admits_caller(sh, &id) && th.as_ref().is_some_and(ok_t)
-        });
-        if m.outcome.as_deref() != Some("canceled") && ok {
-            continue;
-        }
-        let cur = th.and_then(|t| t.request_id);
-        let run = cur.as_deref() == Some(&rid) && st.is_running_external_team_turn(&tid)?;
-        let _ = st.cancel_external_team_request_by_id(&tid, &rid)?;
-        if !rev.affected_threads.contains(&tid) {
-            rev.affected_threads.push(tid.clone());
-        }
-        if run {
-            rev.running_external.push((tid, rid));
+    for sid in ids {
+        rev.extend(cancel_reqs(st, sid, sh)?);
+        if sh.is_none() {
+            let _ = st.cancel_external_team_requests_for_share(sid)?;
         }
     }
     Ok(rev)
+}
+pub(crate) fn open_mut(c: &Core) -> Result<Option<TeamSharingDb>> {
+    let db = TeamSharingDb::open_if_exists(&c.state.root)?;
+    Ok(db.map(|d| d.with_hosted_owner(hosted_owner_check(c))))
+}
+fn cancel_peer_reqs(st: &mut Store, pid: &str) -> Rev {
+    cancel_reqs_sql(st, PEER_REQ_SQL, Some(pid), None, None)
+}
+pub(crate) fn cancel_hosted_reqs_for_session(st: &mut Store, ended: &HostedSession) -> Rev {
+    cancel_reqs_sql(st, HOSTED_REQ_SQL, None, None, Some(ended))
+}
+fn cancel_reqs_sql(
+    st: &mut Store,
+    sql: &str,
+    key: Option<&str>,
+    sh: Option<&TeamShare>,
+    ended: Option<&HostedSession>,
+) -> Rev {
+    #[cfg(test)]
+    if let Some(e) = ended {
+        test_hook("before_cancel_hosted_sqlite", &e.root.to_string_lossy());
+    }
+    let run = |st: &mut Store| {
+        st.atomically("cancel_external_team_reqs", |st| {
+            let mut rev = RevokedExternalTurns::default();
+            let pairs: Vec<(String, String)> = st
+                .conn
+                .prepare(sql)?
+                .query_map(rusqlite::params_from_iter(key), |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (tid, rid) in pairs {
+                let Some(m) = st.external_team_caller_for_request(&tid, &rid)? else {
+                    continue;
+                };
+                if ended.is_some() && matches!(m.outcome.as_deref(), Some("replied" | "retired")) {
+                    continue;
+                }
+                let th = st.find_thread(&tid)?;
+                let ok = sh.is_some_and(|sh| {
+                    let id = ExternalCallerIdentity::from_stored_caller(&m.caller);
+                    let wr = sh.permission == SharePermission::Write && !sh.writes_paused;
+                    let ok_t = |t: &Thread| {
+                        !t.delegate
+                            && st.owns(t)
+                            && t.moved_to.is_none()
+                            && share_covers_thread(sh, t)
+                            && preflight_share_thread_with_store(st, t).is_ok()
+                    };
+                    wr && share_admits_caller(sh, &id) && th.as_ref().is_some_and(ok_t)
+                });
+                let not_canceled = m.outcome.as_deref() != Some("canceled");
+                if not_canceled && ok {
+                    continue;
+                }
+                let cur = th.and_then(|t| t.request_id);
+                let run = cur.as_deref() == Some(&rid) && st.is_running_external_team_turn(&tid)?;
+                let hit = st.cancel_external_team_request_by_id(&tid, &rid)? || run;
+                if hit {
+                    if !rev.affected_threads.contains(&tid) {
+                        rev.affected_threads.push(tid.clone());
+                    }
+                    rev.canceled_requests.push(rid.clone());
+                }
+                if run {
+                    rev.running_external.push((tid, rid));
+                }
+            }
+            if let Some(ended) = ended {
+                let undeliv: Vec<String> = st
+                    .conn
+                    .prepare(ENDED_UNDELIV_SQL)?
+                    .query_map([ended.owner()], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut cleared = 0usize;
+                for rid in undeliv {
+                    cleared += st.conn.execute(
+                        "UPDATE requests SET body=json_set(body,'$.externalReplyDelivered',json('true')) WHERE id=?1 AND json_extract(body,'$.externalReplyDelivered')=0",
+                        [&rid],
+                    )?;
+                    rev.canceled_requests.push(rid);
+                }
+                if cleared > 0 {
+                    crate::store::sync_flag_schema_version_conn(&st.conn)?;
+                }
+            }
+            Ok(rev)
+        })
+    };
+    if ended.is_some() {
+        st.with_durable_commit(run)
+    } else {
+        run(st)
+    }
 }
 async fn mutate<T>(c: &Core, f: impl FnOnce(&mut Store, bool) -> MutOut<T>) -> Result<(T, i64)> {
     let (val, ver, rev, emit) = {
@@ -199,23 +264,36 @@ pub(crate) fn sync_share_fence(c: &Core) -> Result<()> {
     let res = (|| -> Result<bool> {
         let (_g, mut st) = (lock_share_mutations(), c.state.store.lock());
         let now = chrono::Utc::now().timestamp_millis();
-        let (on, hosted_out) = ro(c, |d| {
+        let (on, hosted_out, any_hosted) = ro(c, |d| {
             Ok((
                 d.requires_active_share_fence()?,
                 d.has_pending_hosted_request_routes(now)?,
+                d.has_pending_hosted_request_routes(i64::MIN)?,
             ))
         })?
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false));
         set_fence_durable(&mut st, on)?;
         set_hosted_outbound_fence_durable(&mut st, hosted_out)?;
-        Ok(hosted_out)
+        Ok(any_hosted)
     })();
     if !matches!(res, Ok(false)) {
         super::iroh_transport::schedule_hosted_fence_reconcile(c);
     }
     res.map(|_| ())
 }
-pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, mut up: Up, exp: Exp<'_>) -> ShareRes {
+pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, up: Up, exp: Exp<'_>) -> ShareRes {
+    upsert_live_inner(c, w, up, exp, false).await
+}
+pub(crate) async fn upsert_live_checked(c: &Core, w: OptS<'_>, up: Up, exp: Exp<'_>) -> ShareRes {
+    upsert_live_inner(c, w, up, exp, true).await
+}
+async fn upsert_live_inner(
+    c: &Core,
+    w: OptS<'_>,
+    mut up: Up,
+    exp: Exp<'_>,
+    check_reachability: bool,
+) -> ShareRes {
     let exact = exp.is_some();
     let exp = exp.map(|o| o.map(|(id, v)| (id.as_str(), *v)));
     let (s, ver) = mutate(c, |st, on| {
@@ -229,19 +307,28 @@ pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, mut up: Up, exp: Exp<'_>)
         if up.host_ids.is_empty() {
             up.host_ids.push(c.state.host.clone());
         }
-        let mut db = TeamSharingDb::open(&c.state.root, &c.state.host)?;
-        if up.audience_kind != AudienceKind::Peers
-            && let Some(reason) = db.pending_host_clear_error()?
-        {
-            bail!("{reason}");
+        if check_reachability {
+            let prev = TeamSharingDb::open_if_exists_read_only(&c.state.root)?
+                .and_then(|d| {
+                    d.get_share_by_target(up.target_kind, &up.target_id)
+                        .transpose()
+                })
+                .transpose()?;
+            super::tool::validate_share_reachability(c, prev.as_ref(), &up)?;
         }
+        let mut db = TeamSharingDb::open(&c.state.root, &c.state.host)?
+            .with_hosted_owner(hosted_owner_check(c));
         set_fence_durable(st, true)?;
         #[cfg(test)]
         test_hook("before_sidecar_upsert", &up.target_id);
         let s = db.upsert_if(up, exp).inspect_err(|_| {
             let _ = set_fence_durable(st, db.requires_active_share_fence().unwrap_or(true));
         })?;
-        let (ver, rev) = (db.share_set_version()?, cancel_reqs(st, &s.id, Some(&s))?);
+        let ids = db.share_ids_with_aliases(&s.id)?;
+        let (ver, rev) = (
+            db.share_set_version()?,
+            cancel_reqs_for_ids(st, &ids, Some(&s))?,
+        );
         Ok((s, ver, rev, true))
     })
     .await?;
@@ -414,9 +501,11 @@ fn directory_worker_wanted_in_memory(c: &Core) -> bool {
 
 async fn flush_pending_host_clear(
     c: &Core,
+    session: &Arc<HostedSession>,
     avail: &[std::sync::Arc<dyn TeamDirectory>],
     stop: Option<&watch::Receiver<bool>>,
 ) -> Result<bool> {
+    session.ensure_live()?;
     let root = c.state.root.clone();
     let has_pending = tokio::task::spawn_blocking(move || {
         TeamSharingDb::open_if_exists_read_only(&root)?
@@ -429,8 +518,8 @@ async fn flush_pending_host_clear(
         return Ok(false);
     }
     let lock = directory_host_clear_lock(&c.state.root);
-    let _guard = lock.lock().await;
-    if stop.is_some_and(stop_signaled) {
+    let _guard = session.run(async { Ok(lock.lock().await) }).await?;
+    if stop.is_some_and(stop_signaled) || !session.is_live() {
         return Ok(false);
     }
     let root = c.state.root.clone();
@@ -449,7 +538,7 @@ async fn flush_pending_host_clear(
         if stop.is_some_and(stop_signaled) {
             return Ok(false);
         }
-        if let Some(outcome) = dir.clear_host(c, &host_id, clear_seq).await? {
+        if let Some(outcome) = session.run(dir.clear_host(c, &host_id, clear_seq)).await? {
             handled = Some(match handled {
                 Some(prev) => super::HostClearOutcome {
                     applied_seq: prev.applied_seq.max(outcome.applied_seq),
@@ -463,9 +552,10 @@ async fn flush_pending_host_clear(
     let Some(outcome) = handled else {
         anyhow::bail!("No hosted team directory handled pending host clear");
     };
-    let root = c.state.root.clone();
+    let (root, session_ack) = (c.state.root.clone(), Arc::clone(session));
     let (acked, still_pending) = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
         let _g = lock_share_mutations();
+        session_ack.ensure_live()?;
         match TeamSharingDb::open_if_exists(&root)? {
             Some(mut db) => {
                 let ok = db.ack_host_clear(outcome.applied_seq, outcome.server_clear_seq)?;
@@ -779,60 +869,62 @@ async fn run_directory_reconcile_loop(
         // Phase 0: drain any pending offline host clear BEFORE syncing snapshots or flushing
         // local mutations so stale shares never resurrect and hosted access stays fail-closed
         // until the coordinator confirms the clear.
-        let mut sync_ok = true;
-        if let Err(err) = flush_pending_host_clear(&core, &avail, Some(&stop)).await {
-            tracing::warn!(error = %format!("{err:#}"), "background team directory host clear deferred");
-            sync_ok = false;
-        }
-        if stop_signaled(&stop) {
-            break;
-        }
-        // Snapshot sync runs FIRST after host-clear check so stalled queued local mutations can
-        // never starve policy freshness or delay remote revocations/pauses.
-        if sync_ok {
-            for dir in &avail {
-                if stop_signaled(&stop) {
-                    break;
-                }
-                if let Err(err) = dir.sync_now(&core).await {
-                    tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "background team directory reconcile deferred");
-                    sync_ok = false;
+        let mut sync_ok = false;
+        if let Some(session) = super::sync_hosted_session(&core) {
+            sync_ok = true;
+            if let Err(err) = flush_pending_host_clear(&core, &session, &avail, Some(&stop)).await {
+                tracing::warn!(error = %format!("{err:#}"), "background team directory host clear deferred");
+                sync_ok = false;
+            }
+            if stop_signaled(&stop) {
+                break;
+            }
+            if sync_ok && session.is_live() {
+                for dir in &avail {
+                    if stop_signaled(&stop) || !session.is_live() {
+                        break;
+                    }
+                    if let Err(err) = session.run(dir.sync_now(&core)).await {
+                        tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "background team directory reconcile deferred");
+                        sync_ok = false;
+                    }
                 }
             }
-        }
-        if stop_signaled(&stop) {
-            break;
-        }
-        if sync_ok {
-            match flush_pending_directory_mutations_bounded(
-                &core,
-                Some((
-                    DIRECTORY_BG_FLUSH_MAX_TARGETS,
-                    DIRECTORY_BG_FLUSH_MAX_WALL,
-                    &mut flush_cursor,
-                )),
-                Some(&stop),
-            )
-            .await
-            {
-                Ok((any_acked, flush_err)) => {
-                    if let Some(err) = flush_err {
-                        tracing::warn!(error = %format!("{err:#}"), "background team directory mutation flush deferred");
-                    }
-                    if any_acked && !stop_signaled(&stop) {
-                        for dir in &avail {
-                            if stop_signaled(&stop) {
-                                break;
-                            }
-                            if let Err(err) = dir.sync_now(&core).await {
-                                tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "trailing background team directory reconcile deferred");
-                                sync_ok = false;
+            if stop_signaled(&stop) {
+                break;
+            }
+            if sync_ok && session.is_live() {
+                match flush_pending_directory_mutations_bounded(
+                    &core,
+                    &session,
+                    Some((
+                        DIRECTORY_BG_FLUSH_MAX_TARGETS,
+                        DIRECTORY_BG_FLUSH_MAX_WALL,
+                        &mut flush_cursor,
+                    )),
+                    Some(&stop),
+                )
+                .await
+                {
+                    Ok((any_acked, flush_err)) => {
+                        if let Some(err) = flush_err {
+                            tracing::warn!(error = %format!("{err:#}"), "background team directory mutation flush deferred");
+                        }
+                        if any_acked && !stop_signaled(&stop) && session.is_live() {
+                            for dir in &avail {
+                                if stop_signaled(&stop) || !session.is_live() {
+                                    break;
+                                }
+                                if let Err(err) = session.run(dir.sync_now(&core)).await {
+                                    tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "trailing background team directory reconcile deferred");
+                                    sync_ok = false;
+                                }
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    tracing::warn!(error = %format!("{err:#}"), "background team directory mutation flush deferred");
+                    Err(err) => {
+                        tracing::warn!(error = %format!("{err:#}"), "background team directory mutation flush deferred");
+                    }
                 }
             }
         }
@@ -870,12 +962,12 @@ async fn run_directory_reconcile_loop(
 }
 
 fn spawn_target_sync(c: &Core, tk: ShareTargetKind, tid: String) {
-    if !c.state.config.lock().team_sharing.hosted_directory_enabled {
+    let Some(session) = super::sync_hosted_session(c) else {
         return;
-    }
+    };
     let core = c.clone();
     c.runtime().spawn(async move {
-        match sync_target_pending(&core, tk, &tid).await {
+        match sync_target_pending(&core, &session, tk, &tid).await {
             Ok(true) => request_directory_reconcile(&core),
             Ok(false) => {}
             Err(err) => {
@@ -889,14 +981,49 @@ fn spawn_target_sync(c: &Core, tk: ShareTargetKind, tid: String) {
 /// available directory succeeds AND at least one publishing directory returns `Some(ack)`.
 /// Returns `Ok(true)` when a mutation was acknowledged, `Ok(false)` when nothing was sent,
 /// and `Err` on persistence, publication, or timeout failures so explicit sync never masks them.
-async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result<bool> {
+async fn drop_mismatched_pending_for_core(
+    c: &Core,
+    session: &HostedSession,
+) -> Result<Option<Option<String>>> {
+    let (res, _) = mutate(c, |st, _| {
+        session.ensure_live()?;
+        let Some(opt) = hosted_owner_check(c) else {
+            return Ok((Some(None), 0, Default::default(), false));
+        };
+        let Some(o) = opt else {
+            return Ok((None, 0, Default::default(), false));
+        };
+        let (mut ver, mut rev) = (0, RevokedExternalTurns::default());
+        if let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? {
+            let ids = db.drop_mismatched_pending_owners(&o)?;
+            if !ids.is_empty() {
+                set_fence_durable(st, db.requires_active_share_fence()?)?;
+                (ver, rev) = (
+                    db.share_set_version()?,
+                    cancel_reqs_for_ids(st, &ids, None)?,
+                );
+            }
+        }
+        Ok((Some(Some(o)), ver, rev, ver > 0))
+    })
+    .await?;
+    Ok(res)
+}
+
+pub(super) async fn sync_target_pending(
+    c: &Core,
+    session: &Arc<HostedSession>,
+    tk: ShareTargetKind,
+    tid: &str,
+) -> Result<bool> {
+    session.ensure_live()?;
     if !c.state.config.lock().team_sharing.hosted_directory_enabled
         || is_team_clearing(&c.state.root)
     {
         return Ok(false);
     }
     let target_lock = directory_target_lock(c, tk, tid);
-    let _target_guard = target_lock.lock().await;
+    let _target_guard = session.run(async { Ok(target_lock.lock().await) }).await?;
     if is_team_clearing(&c.state.root) {
         return Ok(false);
     }
@@ -907,14 +1034,26 @@ async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result
     if dirs.is_empty() {
         return Ok(false);
     }
+    let Some(expected_owner) = drop_mismatched_pending_for_core(c, session).await? else {
+        return Ok(false);
+    };
     let claimed = {
         let _g = lock_share_mutations();
+        session.ensure_live()?;
         let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? else {
             return Ok(false);
         };
         let Some(p) = db.directory_pending_state(tk, tid)? else {
             return Ok(false);
         };
+        if let Some(a) = expected_owner.as_deref()
+            && db
+                .directory_pending_owner(tk, tid, p.pending_gen)?
+                .as_deref()
+                != Some(a)
+        {
+            return Ok(false);
+        }
         let share_opt = db.get_share_by_target(tk, tid)?;
         let op = match (share_opt, p.pending_kind.as_str()) {
             (Some(s), "pause") if s.audience_kind != AudienceKind::Peers => {
@@ -973,7 +1112,11 @@ async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result
     for dir in dirs {
         match tokio::time::timeout(
             DIRECTORY_MUTATION_TIMEOUT,
-            dir.sync_share_mutation(c, op.clone()),
+            session.run(dir.sync_share_mutation_for_owner(
+                c,
+                op.clone(),
+                expected_owner.as_deref(),
+            )),
         )
         .await
         {
@@ -1004,15 +1147,25 @@ async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result
     }
     if let Some(ack) = ack {
         let _g = lock_share_mutations();
-        if let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? {
+        #[cfg(test)]
+        test_hook("before_directory_ack_commit", tid);
+        session.ensure_live()?;
+        if let Some(w) = expected_owner.as_deref()
+            && hosted_owner_check(c).flatten().as_deref() != Some(w)
+        {
+            return Ok(false);
+        }
+        if let Some(db) = TeamSharingDb::open_if_exists(&c.state.root)? {
+            let mut db = db.with_hosted_owner(expected_owner.map(Some));
             db.ack_directory_local_pending(tk, tid, pgen, Some(&ack), op_kind)?;
         }
         return Ok(true);
     }
     Ok(false)
 }
-async fn flush_pending_directory_mutations(c: &Core) -> Result<bool> {
-    let (any_acked, first_err) = flush_pending_directory_mutations_bounded(c, None, None).await?;
+async fn flush_pending_directory_mutations(c: &Core, session: &Arc<HostedSession>) -> Result<bool> {
+    let (any_acked, first_err) =
+        flush_pending_directory_mutations_bounded(c, session, None, None).await?;
     match first_err {
         Some(err) => Err(err),
         None => Ok(any_acked),
@@ -1021,14 +1174,22 @@ async fn flush_pending_directory_mutations(c: &Core) -> Result<bool> {
 
 async fn flush_pending_directory_mutations_bounded(
     c: &Core,
+    session: &Arc<HostedSession>,
     limit: Option<(usize, Duration, &mut usize)>,
     stop: Option<&watch::Receiver<bool>>,
 ) -> Result<(bool, Option<anyhow::Error>)> {
+    session.ensure_live()?;
+    let Some(expected_owner) = drop_mismatched_pending_for_core(c, session).await? else {
+        return Ok((false, None));
+    };
     let mut targets: Vec<(ShareTargetKind, String)> = {
         let _g = lock_share_mutations();
+        session.ensure_live()?;
         match TeamSharingDb::open_if_exists(&c.state.root)? {
             Some(mut db) => {
-                db.enqueue_untracked_directory_shares()?;
+                if expected_owner.is_none() {
+                    db.enqueue_untracked_directory_shares()?;
+                }
                 db.list_pending_directory_sync()?
                     .into_iter()
                     .map(|p| (p.target_kind, p.target_id))
@@ -1050,7 +1211,7 @@ async fn flush_pending_directory_mutations_bounded(
     let started = tokio::time::Instant::now();
     let (mut any_acked, mut first_err, mut attempted) = (false, None, 0usize);
     for (tk, tid) in targets {
-        if stop.is_some_and(stop_signaled) {
+        if stop.is_some_and(stop_signaled) || !session.is_live() {
             break;
         }
         if max_n.is_some_and(|n| attempted >= n) {
@@ -1063,7 +1224,7 @@ async fn flush_pending_directory_mutations_bounded(
             if rem.is_zero() {
                 break;
             }
-            match tokio::time::timeout(rem, sync_target_pending(c, tk, &tid)).await {
+            match tokio::time::timeout(rem, sync_target_pending(c, session, tk, &tid)).await {
                 Ok(res) => res,
                 Err(_) => {
                     if first_err.is_none() {
@@ -1076,7 +1237,7 @@ async fn flush_pending_directory_mutations_bounded(
                 }
             }
         } else {
-            sync_target_pending(c, tk, &tid).await
+            sync_target_pending(c, session, tk, &tid).await
         };
         attempted += 1;
         match step_res {
@@ -1092,35 +1253,45 @@ async fn flush_pending_directory_mutations_bounded(
     }
     Ok((any_acked, first_err))
 }
-pub(crate) async fn revoke_live(c: &Core, sid: &str) -> Result<(Option<ShareRevocation>, i64)> {
+pub(crate) async fn revoke_live(c: &Core, sid: &str) -> Result<(ShareRevocation, i64)> {
     let sid = non_empty(sid, "id")?;
     let (r, ver) = mutate(c, |st, _| {
         ensure!(
             !is_team_clearing(&c.state.root),
             "Team sharing is clearing local history"
         );
-        let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? else {
-            return Ok((None, 0, Default::default(), false));
-        };
-        let (r, ver) = (db.revoke_share(sid)?, db.share_set_version()?);
+        let mut db = open_mut(c)?.context("Share not found")?;
+        let cancel_ids = db.share_ids_with_aliases(sid)?;
+        let r = db.revoke_share(sid)?.context("Share not found")?;
+        let ver = db.share_set_version()?;
         #[cfg(test)]
         test_hook("before_fence_lower", sid);
         set_fence_durable(st, db.requires_active_share_fence()?)?;
-        let emit = r.is_some();
-        let rev = if emit {
-            cancel_reqs(st, sid, None)?
-        } else {
-            Default::default()
-        };
-        Ok((r, ver, rev, emit))
+        let rev = cancel_reqs_for_ids(st, &cancel_ids, None)?;
+        Ok((r, ver, rev, true))
     })
     .await?;
-    if let Some(ref rev) = r {
-        spawn_target_sync(c, rev.target_kind, rev.target_id.clone());
-    }
+    spawn_target_sync(c, r.target_kind, r.target_id.clone());
     Ok((r, ver))
 }
 pub(crate) async fn pause_live(c: &Core, sid: &str, paused: bool, exp: Option<i64>) -> ShareRes {
+    pause_live_inner(c, sid, paused, exp, false).await
+}
+pub(crate) async fn pause_live_checked(
+    c: &Core,
+    sid: &str,
+    paused: bool,
+    exp: Option<i64>,
+) -> ShareRes {
+    pause_live_inner(c, sid, paused, exp, true).await
+}
+async fn pause_live_inner(
+    c: &Core,
+    sid: &str,
+    paused: bool,
+    exp: Option<i64>,
+    check_reachability: bool,
+) -> ShareRes {
     let sid = non_empty(sid, "id")?;
     let (s, ver) = mutate(c, |st, on| {
         ensure!(paused || on, "Team sharing is turned off");
@@ -1128,10 +1299,19 @@ pub(crate) async fn pause_live(c: &Core, sid: &str, paused: bool, exp: Option<i6
             !is_team_clearing(&c.state.root),
             "Team sharing is clearing local history"
         );
-        let mut db = TeamSharingDb::open_if_exists(&c.state.root)?.context("Share not found")?;
+        let mut db = open_mut(c)?.context("Share not found")?;
+        if check_reachability
+            && !paused
+            && let Some(ex) = db.get_share(sid)?
+            && ex.permission == SharePermission::Write
+            && ex.writes_paused
+        {
+            super::tool::check_audience_reachable(c, ex.audience_kind, &ex.acl)?;
+        }
+        let cancel_ids = db.share_ids_with_aliases(sid)?;
         let s = db.pause_if(sid, paused, exp)?.context("Share not found")?;
         let ver = db.share_set_version()?;
-        let rev = cancel_reqs(st, sid, on.then_some(&s))?;
+        let rev = cancel_reqs_for_ids(st, &cancel_ids, on.then_some(&s))?;
         Ok((s, ver, rev, true))
     })
     .await?;
@@ -1198,6 +1378,7 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
             }))
         }
         "team.directory.sync" => {
+            ensure!(sharing_on(c), "Team sharing is turned off");
             ensure!(
                 c.state.config.lock().team_sharing.hosted_directory_enabled,
                 "Hosted team directory is turned off"
@@ -1207,18 +1388,33 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
                 "Team sharing is clearing local history"
             );
             let metrics = shared_metrics(&c.state.root);
-            let dirs: Vec<_> = directories()
-                .into_iter()
-                .filter(|d| d.is_available(c))
-                .collect();
-            if let Err(err) = flush_pending_host_clear(c, &dirs, None).await {
+            let all = directories();
+            let dirs: Vec<_> = all.iter().filter(|d| d.is_available(c)).cloned().collect();
+            if dirs.is_empty() && !all.is_empty() {
+                metrics.record_directory_sync(false);
+                let msg = match hosted_owner_check(c) {
+                    Some(None) => None,
+                    chk => all.iter().find_map(|d| d.status(c).last_error).or_else(|| {
+                        let s = chk.flatten()?;
+                        ro(c, |db| db.directory_owner_block_reason(Some(&s))).ok()??
+                    }),
+                };
+                let fb = "Hosted team directory is not available (sign in required)";
+                bail!("{}", msg.as_deref().unwrap_or(fb));
+            }
+            if dirs.is_empty() {
+                return Ok(json!({ "directories": [] }));
+            }
+            let session = super::sync_hosted_session(c)
+                .context("Hosted team directory is not available (sign in required)")?;
+            if let Err(err) = flush_pending_host_clear(c, &session, &dirs, None).await {
                 metrics.record_directory_sync(false);
                 return Err(err);
             }
-            let pass1_err = flush_pending_directory_mutations(c).await.err();
+            let pass1_err = flush_pending_directory_mutations(c, &session).await.err();
             let (mut results, mut synced_ok, mut sync_err) = (Vec::new(), 0_u64, None);
             for dir in &dirs {
-                match dir.sync_now(c).await {
+                match session.run(dir.sync_now(c)).await {
                     Ok(st) => {
                         synced_ok += 1;
                         results.push(st);
@@ -1239,7 +1435,7 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
             let final_err = if let Some(err) = sync_err {
                 Some(err)
             } else {
-                match flush_pending_directory_mutations(c).await {
+                match flush_pending_directory_mutations(c, &session).await {
                     Err(err) => {
                         metrics.record_directory_sync(false);
                         Some(err)
@@ -1248,7 +1444,7 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
                         results.clear();
                         let mut post_err = None;
                         for dir in &dirs {
-                            match dir.sync_now(c).await {
+                            match session.run(dir.sync_now(c)).await {
                                 Ok(st) => results.push(st),
                                 Err(err) => {
                                     metrics.record_directory_sync(false);

@@ -21,7 +21,6 @@ function makeUpdates(status: UpdateStatus): Updates {
     saving: false,
     check: vi.fn(),
     install: vi.fn(),
-    checksEnded: 0,
     failure: { shown: null, dismiss: vi.fn() },
     goingBack: null,
     goBack: vi.fn(),

@@ -26,6 +26,7 @@ const pr = (number: number, threadId: string, extra: Partial<PullRequest> = {}) 
     threadId,
     url: `https://github.com/owner/repo/pull/${number}`,
     title: `Change ${number}`,
+    body: '',
     number,
     state: 'OPEN',
     isDraft: false,
@@ -51,6 +52,14 @@ const openThread = vi.fn();
 const fail = vi.fn();
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  // The … menu places itself with one.
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
   vi.mocked(workflow).mockResolvedValue(undefined);
   vi.mocked(openUrl).mockResolvedValue(undefined);
   container = document.createElement('div');
@@ -75,7 +84,7 @@ const numbers = () => rows().map((row) => row.querySelector('.prs-number')!.text
 const link = (text: string) =>
   [...container.querySelectorAll('a')].find((each) => each.textContent === text)!;
 const button = (text: string) =>
-  [...container.querySelectorAll('button')].find((each) => each.textContent === text)!;
+  [...container.querySelectorAll('button')].find((each) => each.textContent.trim() === text)!;
 const press = (key: string) =>
   act(async () =>
     container
@@ -160,6 +169,32 @@ it('lists open pull requests by group and shows the first one beside them', asyn
   expect(workflow).not.toHaveBeenCalled();
 });
 
+it('loads only the selected description from a lean index and keeps the live title', async () => {
+  const first = pr(41, 'a', { body: undefined });
+  const second = pr(42, 'b', { body: undefined });
+  vi.mocked(workflow)
+    .mockResolvedValueOnce({ pr: { ...first, title: 'Old title', body: 'First description' } })
+    .mockResolvedValueOnce({ pr: { ...second, body: 'Second description' } });
+  await show({ threads, prs: [first, second] });
+  expect(workflow).toHaveBeenCalledTimes(1);
+  expect(workflow).toHaveBeenCalledWith(
+    'a',
+    'pr_preview',
+    expect.objectContaining({ url: first.url }),
+  );
+  const detail = container.querySelector('.prs-detail')!;
+  expect(detail.textContent).toContain('First description');
+  expect(detail.textContent).toContain(first.title);
+  await act(async () => rows()[1].click());
+  expect(workflow).toHaveBeenLastCalledWith(
+    'b',
+    'pr_preview',
+    expect.objectContaining({ url: second.url }),
+  );
+  expect(detail.textContent).toContain('Second description');
+  expect(detail.textContent).not.toContain('First description');
+});
+
 it('shows the selected pull request: its thread, branch, checks by name, and its actions', async () => {
   const checks = [
     { name: 'test', state: 'passed' as const, link: 'https://ci.example/test' },
@@ -176,28 +211,42 @@ it('shows the selected pull request: its thread, branch, checks by name, and its
   const detail = container.querySelector<HTMLElement>('.prs-detail')!;
   expect(detail.dataset.pr).toBe(rows()[1].dataset.pr);
   expect(detail.querySelector('[data-copy="branch-2"]')).not.toBeNull();
-  expect(
-    [...detail.querySelectorAll<HTMLElement>('.prs-checks li')].map((item) => [
-      item.children[1].textContent,
-      item.dataset.check,
-    ]),
-  ).toEqual([
-    ['test', 'passed'],
+  // As in a thread's PR tab: what failed shows at once, what passed on request.
+  const checkRows = () =>
+    [...detail.querySelectorAll<HTMLElement>('.prs-check-item')].map((item) => [
+      item.querySelector('.prs-check-item-name')!.textContent,
+      item.querySelector('.prs-check-state')!.textContent,
+    ]);
+  expect(checkRows()).toEqual([['typecheck', 'failed']]);
+  await act(async () =>
+    detail.querySelector<HTMLButtonElement>('.prs-gate-card button[aria-expanded]')!.click(),
+  );
+  expect(checkRows()).toEqual([
     ['typecheck', 'failed'],
+    ['test', 'passed'],
   ]);
   const checkLink = link('test');
   expect(checkLink.getAttribute('href')).toBe('https://ci.example/test');
   expect(checkLink.getAttribute('rel')).toBe('noopener noreferrer');
   await act(async () => checkLink.click());
-  await act(async () => button('Open on GitHub').click());
+  await act(async () => button('GitHub').click());
   expect(vi.mocked(openUrl).mock.calls).toEqual([
     ['https://ci.example/test'],
     ['https://github.com/owner/repo/pull/2'],
   ]);
-  expect(detail.querySelector('[data-copy="https://github.com/owner/repo/pull/2"]')).not.toBeNull();
-  await act(async () => button('Open thread').click());
+  // GitHub stays in reach; the rest is behind the … menu.
+  const more = detail.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!;
+  const choose = async (label: string) => {
+    await act(async () => more.click());
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    const item = items.find((each) => each.textContent?.trim() === label)!;
+    const labels = items.map((each) => each.textContent?.trim());
+    await act(async () => item.click());
+    return labels;
+  };
+  expect(await choose('Open thread')).toEqual(['Copy link', 'Open thread', 'Detach']);
   expect(openThread.mock.calls).toEqual([['b']]);
-  await act(async () => button('Detach').click());
+  await choose('Detach');
   expect(vi.mocked(workflow).mock.calls).toEqual([
     ['b', 'detach_pr', { url: 'https://github.com/owner/repo/pull/2' }],
   ]);
@@ -305,6 +354,17 @@ it('makes PR numbers clickable in list rows across states and in the detail head
   expect(headerLink.getAttribute('href')).toBe('https://github.com/owner/repo/pull/11');
   expect(headerLink.getAttribute('rel')).toBe('noopener noreferrer');
   expect(headerLink.draggable).toBe(false);
+  vi.mocked(openUrl).mockClear();
+  await act(async () => {
+    headerLink.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 10 }));
+    window.getSelection()!.selectAllChildren(headerLink);
+    for (const type of ['mouseup', 'click']) {
+      headerLink.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, cancelable: true, clientX: 80, detail: 1 }),
+      );
+    }
+  });
+  expect(openUrl).not.toHaveBeenCalled();
   await act(async () => headerLink.click());
   expect(openUrl).toHaveBeenLastCalledWith('https://github.com/owner/repo/pull/11');
 
@@ -350,8 +410,9 @@ it('does not turn unsafe PR or check URLs into clickable links', async () => {
   });
   expect(container.querySelector('a.prs-number-link')).toBeNull();
   expect(container.querySelector('.prs-detail a.prs-header-link')).toBeNull();
-  expect(container.querySelector('.prs-checks a')).toBeNull();
-  expect(button('Open on GitHub').disabled).toBe(true);
+  expect(container.querySelector('.prs-gate-card a')).toBeNull();
+  expect(container.querySelectorAll('.prs-check-item').length).toBe(1);
+  expect(button('GitHub')).toBeUndefined();
   expect(openUrl).not.toHaveBeenCalled();
 });
 
@@ -382,9 +443,13 @@ it('keeps advisory failures out of Blocked and aligns Checks summary with requir
   });
   expect(rows()[0].dataset.group).toBe('other');
   expect(rows()[0].querySelector('.prs-state')!.textContent).toBe('review required');
-  expect(container.querySelector('.prs-checks h3 span')!.textContent).toBe('required passed');
-  expect(container.querySelector('.prs-detail dd .pr-merge-state')!.textContent).toBe(
-    'review required',
+  expect(container.querySelector('.prs-gate-card .prs-tone-passed')!.textContent).toContain(
+    'Required checks passed',
+  );
+  // The chip and the review row say what the PR waits on; nothing repeats it under them.
+  expect(container.querySelector('.prs-detail .pr-merge-state')).toBeNull();
+  expect(container.querySelector('.prs-detail .prs-gate-card')!.textContent).toContain(
+    'Review required',
   );
 });
 
@@ -408,6 +473,55 @@ it('keeps unknown via thread IDs inert and labels lean advisory-only snapshots a
     ],
   });
   expect(button('deleted-worker-id')).toBeUndefined();
-  expect(container.querySelector('.prs-detail dl')!.textContent).toContain('via deleted-worker-id');
-  expect(container.querySelector('.prs-checks h3 span')!.textContent).toBe('required passed');
+  expect(container.querySelector('.thread-prs-eyebrow-meta')!.textContent).toContain(
+    'via deleted-worker-id',
+  );
+  expect(container.querySelector('.prs-gate-card .prs-tone-passed')!.textContent).toContain(
+    'Required checks passed',
+  );
+});
+
+it('lets the details be dragged wider or narrower, within bounds, and keeps the width', async () => {
+  localStorage.removeItem('river-pilot-prs-detail');
+  await show({ threads, prs: [pr(1, 'a', { readyToMerge: true })] });
+  const columns = container.querySelector<HTMLElement>('.prs-columns')!;
+  const divider = container.querySelector<HTMLElement>('.prs-resizer')!;
+  const width = () => Number(divider.getAttribute('aria-valuenow'));
+  const initial = width();
+  expect(columns.style.getPropertyValue('--prs-detail')).toBe(`${initial}px`);
+  const arrow = (key: string) =>
+    act(async () =>
+      divider.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+    );
+  await arrow('ArrowLeft');
+  expect(width()).toBeGreaterThan(initial);
+  expect(localStorage.getItem('river-pilot-prs-detail')).toBe(String(width()));
+  for (let at = 0; at < 80; at += 1) await arrow('ArrowRight');
+  expect(width()).toBe(Number(divider.getAttribute('aria-valuemin')));
+  for (let at = 0; at < 80; at += 1) await arrow('ArrowLeft');
+  expect(width()).toBe(Number(divider.getAttribute('aria-valuemax')));
+  await act(async () => divider.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+  expect(width()).toBe(initial);
+  // The arrows move the divider, not the list's selection.
+  expect(rows()[0].getAttribute('aria-selected')).toBe('true');
+});
+
+it('colours each state of a row by what it means for merging, not by the row', async () => {
+  await show({
+    threads,
+    prs: [
+      pr(7, 'a', {
+        isDraft: true,
+        reviewDecision: 'REVIEW_REQUIRED',
+        mergeable: 'CONFLICTING',
+      }),
+    ],
+  });
+  const tone = (chip: Element) =>
+    ['passed', 'pending', 'failed', 'queued', 'draft', 'unknown'].filter((each) =>
+      chip.classList.contains(each),
+    );
+  const chips = [...rows()[0].querySelectorAll('.prs-state > *')];
+  // Waiting on a review is not a failure, and neither is being a draft; conflicts are.
+  expect(chips.map(tone)).toEqual([['pending'], ['failed'], ['draft']]);
 });

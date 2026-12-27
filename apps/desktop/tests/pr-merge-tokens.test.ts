@@ -77,7 +77,7 @@ it('retains explicit merge-ready proof in the same token order', () => {
 it('keeps errors in detail rather than expanding the status line', () => {
   const error = 'Forge request failed with a response that needs investigation';
   expect(prMergeTokens({ ...pr, error })).toEqual([
-    { kind: 'error', label: 'status unavailable', detail: error },
+    { kind: 'error', tone: 'unknown', label: 'status unavailable', detail: error },
   ]);
 });
 

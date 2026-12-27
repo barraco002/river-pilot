@@ -34,7 +34,14 @@ async function openPr(id, number) {
   const entry = $(`.prs-row*=#${number}`);
   await entry.waitForDisplayed();
   await entry.click();
-  await $(`[aria-label="Detach PR #${number}"]`).waitForDisplayed();
+  await $('.prs-detail [aria-label="More actions"]').waitForDisplayed();
+}
+
+/** Detaches the PR the page shows, from its … menu, and waits for it to leave the list. */
+async function detachShown(number) {
+  await $('.prs-detail [aria-label="More actions"]').click();
+  await $('[role="menuitem"]*=Detach').click();
+  await $(`.prs-row*=#${number}`).waitForExist({ reverse: true });
 }
 
 const attached = async (id) =>
@@ -90,8 +97,7 @@ describe('Explicit PR ownership', () => {
     assert.deepEqual(await attached(owner), urls);
 
     await openPr(owner, 51);
-    await $('[aria-label="Detach PR #51"]').click();
-    await $('[aria-label="Detach PR #51"]').waitForExist({ reverse: true });
+    await detachShown(51);
     assert.deepEqual(await attached(owner), [urls[1]]);
     const repeat = await workflow(owner, 'detach_pr', { url: urls[0] });
     assert.equal(repeat.detached, false);
@@ -118,8 +124,7 @@ describe('Explicit PR ownership', () => {
         /Forge is offline/,
       );
       await assert.rejects(workflow(owner, 'pr_status', { url: urls[1] }), /Forge is offline/);
-      await $('[aria-label="Detach PR #52"]').click();
-      await $('[aria-label="Detach PR #52"]').waitForExist({ reverse: true });
+      await detachShown(52);
       assert.deepEqual(await attached(owner), []);
       assert.deepEqual(await attached(reader), []);
       const index = await workflow('', 'pr_index');

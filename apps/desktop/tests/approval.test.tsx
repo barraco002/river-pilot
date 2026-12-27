@@ -359,9 +359,10 @@ it('renders simulator_device as one-time consent and simulator_action as thread-
     'First time an agent accesses this simulator',
   );
   // Per-device consent is persisted globally per UDID, never offered as a per-thread grant.
-  expect(
-    [...container.querySelectorAll('button')].map((button) => button.textContent),
-  ).toEqual(['Allow once', 'Decline']);
+  expect([...container.querySelectorAll('button')].map((button) => button.textContent)).toEqual([
+    'Allow once',
+    'Decline',
+  ]);
   expect(grantLines(['simulator_device'])).toEqual([]);
 
   const actionCard: Item = {
@@ -388,7 +389,14 @@ it('renders simulator_device as one-time consent and simulator_action as thread-
   expect(alwaysBtn).toBeDefined();
   await act(async () => alwaysBtn!.click());
   expect(sent).toEqual([
-    { action: 'approve', id: 'thread', request: 'sim-act', allow: true, answers: {}, for_thread: true },
+    {
+      action: 'approve',
+      id: 'thread',
+      request: 'sim-act',
+      allow: true,
+      answers: {},
+      for_thread: true,
+    },
   ]);
 
   expect(grantLines(['simulator_action'])).toEqual([
@@ -439,4 +447,317 @@ it('says why for what the call does, not every action its rule covers', async ()
   const open = approval('s', 'switch_workspace', { cwd: '/repo/.git' });
   await renderFor([because(open, 'restricted_edit')], vi.fn(), true);
   expect(reason()?.textContent).toContain('Opening a workspace inside .git');
+});
+
+it('renders team_share share/update consent cards with verbatim underscores, recipients, accurate copy, and no Always allow', async () => {
+  const shareThreadItem: Item = {
+    id: 'thread:team-share-human-only:share-1',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `team_share: Share thread "my_secret_thread" (tid-1) with alice_dev@example.com (read-only)?\n${JSON.stringify(
+      {
+        op: 'share',
+        targetKind: 'thread',
+        targetId: 'tid-1',
+        targetTitle: 'my_secret_thread',
+        audienceKind: 'emails',
+        permission: 'read',
+        writesPaused: false,
+        hostIds: ['host_alpha'],
+        acl: [{ kind: 'email', id: 'alice_dev@example.com' }],
+      },
+      null,
+      2,
+    )}`,
+    request: { id: 'thread:team-share-human-only:share-1', question: false, reason: 'share' },
+  };
+  await renderFor([shareThreadItem], vi.fn(), true);
+  const cardText = container.querySelector('.approval-card')!.textContent ?? '';
+  expect(cardText).toContain('my_secret_thread');
+  expect(cardText).toContain('alice_dev@example.com');
+  expect(cardText).not.toContain('my secret thread');
+  expect(cardText).not.toContain('alice dev@example.com');
+  expect(cardText).toContain('Read-only');
+  expect(cardText).not.toContain('"audienceKind"');
+  expect(reason()?.textContent).toContain('read');
+  expect(reason()?.textContent).toContain('without sending messages');
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+
+  const updateWarpItem: Item = {
+    id: 'thread:team-share-human-only:update-1',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `team_share: Share warp "release_warp" (wid-1) with everyone in your organization (Company) (read/write)?\n${JSON.stringify(
+      {
+        op: 'update',
+        targetKind: 'warp',
+        targetId: 'wid-1',
+        targetTitle: 'release_warp',
+        audienceKind: 'org',
+        permission: 'write',
+        writesPaused: false,
+        hostIds: ['host_alpha'],
+        acl: [],
+      },
+      null,
+      2,
+    )}`,
+    request: { id: 'thread:team-share-human-only:update-1', question: false, reason: 'share' },
+  };
+  await renderFor([updateWarpItem], vi.fn(), true);
+  const warpText = container.querySelector('.approval-card')!.textContent ?? '';
+  expect(warpText).toContain('release_warp');
+  expect(warpText).toContain('Everyone in your organization (Company)');
+  expect(warpText).toContain('Read & message');
+  expect(reason()?.textContent).toContain('every shareable thread in this warp');
+  expect(reason()?.textContent).toContain('send messages');
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+});
+
+it('renders team_share pause_writes unpause consent card with recipients, write access, verbatim underscores, and no Always allow', async () => {
+  const resumeWritesItem: Item = {
+    id: 'thread:team-share-human-only:resume-1',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `team_share: Resume teammate messages on thread "my_paused_thread" (tid-2) for bob_ops@example.com?\n${JSON.stringify(
+      {
+        op: 'pause_writes',
+        id: 'share-2',
+        targetKind: 'thread',
+        targetId: 'tid-2',
+        targetTitle: 'my_paused_thread',
+        audienceKind: 'emails',
+        permission: 'write',
+        writesPaused: false,
+        acl: [{ kind: 'email', id: 'bob_ops@example.com' }],
+      },
+      null,
+      2,
+    )}`,
+    request: { id: 'thread:team-share-human-only:resume-1', question: false, reason: 'share' },
+  };
+  await renderFor([resumeWritesItem], vi.fn(), true);
+  const cardText = container.querySelector('.approval-card')!.textContent ?? '';
+  expect(cardText).toContain('my_paused_thread');
+  expect(cardText).toContain('bob_ops@example.com');
+  expect(cardText).not.toContain('my paused thread');
+  expect(cardText).not.toContain('bob ops@example.com');
+  expect(cardText).toContain('Read & message');
+  expect(reason()?.textContent).toContain('Resuming messages');
+  expect(reason()?.textContent).toContain('send messages');
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+});
+
+it('renders warp widening consent cards with shared warp recipients, permission, verbatim underscores, and no Always allow', async () => {
+  const assignItem: Item = {
+    id: 'thread:team-share-human-only:warp-assign-1',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `warp\n${JSON.stringify(
+      {
+        op: 'assign',
+        newlySharedThreads: [{ id: 'tid-3', title: 'incident_notes' }],
+        shareId: 'share-warp-1',
+        shareVersion: 3,
+        warpId: 'wid-1',
+        warpName: 'shared_ops_warp',
+        audienceKind: 'emails',
+        permission: 'write',
+        writesPaused: false,
+        acl: [{ kind: 'email', id: 'carol_eng@example.com' }],
+      },
+      null,
+      2,
+    )}`,
+    request: {
+      id: 'thread:team-share-human-only:warp-assign-1',
+      question: false,
+      reason: 'share',
+    },
+  };
+  await renderFor([assignItem], vi.fn(), true);
+  const assignText = container.querySelector('.approval-card')!.textContent ?? '';
+  expect(assignText).toContain('shared_ops_warp');
+  expect(assignText).toContain('incident_notes');
+  expect(assignText).toContain('carol_eng@example.com');
+  expect(assignText).toContain('Read & message');
+  expect(assignText).not.toContain('"newlySharedThreads"');
+  expect(reason()?.textContent).toContain('shared warp');
+  expect(reason()?.textContent).toContain('send messages');
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+
+  const spawnItem: Item = {
+    id: 'thread:team-share-human-only:warp-spawn-1',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `warp\n${JSON.stringify(
+      {
+        op: 'spawn',
+        title: 'child_worker_task',
+        shareId: 'share-warp-1',
+        shareVersion: 3,
+        warpId: 'wid-1',
+        warpName: 'shared_ops_warp',
+        audienceKind: 'org',
+        permission: 'read',
+        writesPaused: false,
+        acl: [],
+      },
+      null,
+      2,
+    )}`,
+    request: {
+      id: 'thread:team-share-human-only:warp-spawn-1',
+      question: false,
+      reason: 'share',
+    },
+  };
+  await renderFor([spawnItem], vi.fn(), true);
+  const spawnText = container.querySelector('.approval-card')!.textContent ?? '';
+  expect(spawnText).toContain('shared_ops_warp');
+  expect(spawnText).toContain('child_worker_task');
+  expect(spawnText).toContain('Everyone in your organization (Company)');
+  expect(spawnText).toContain('Read-only');
+  expect(reason()?.textContent).toContain('everyone in your organization');
+  expect(reason()?.textContent).toContain('without sending messages');
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+});
+
+it('keeps share_artifact approval copy and one-time actions unchanged', async () => {
+  const artifactItem = because(
+    approval('art-1', 'share_artifact', {
+      op: 'publish',
+      targetKind: 'brief',
+      targetRef: 'brief-1',
+      title: 'weekly_brief',
+      provider: 'team-docs',
+      providerLabel: 'Team Docs',
+      audienceKind: 'org',
+      audienceLabel: 'Your organization',
+      liveSync: false,
+    }),
+    'share',
+  );
+  await renderFor([artifactItem], vi.fn(), true);
+  expect(container.querySelector('.approval-heading')?.textContent).toContain(
+    'Approval needed · share artifact',
+  );
+  expect(container.querySelector('.approval-card')?.textContent).toContain('weekly_brief');
+  expect(reason()?.textContent).toBe(
+    'Sharing an artifact publishes it outside River Pilot and requires confirmation.',
+  );
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+});
+
+it('handles legacy/minimal team_share payloads, peers with writesPaused, callerThread, forward-compatible enums, and unparsed team-share IDs without artifact copy', async () => {
+  // 1. Unparsed fallback with team-share-human-only ID never falls back to artifact-sharing copy.
+  const unparsedTeamShare: Item = {
+    id: 'thread:team-share-human-only:broken-1',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: 'team_share: Share thread "line1\nline2" (tid-1)\n{"op":"share"}',
+    request: { id: 'thread:team-share-human-only:broken-1', question: false, reason: 'share' },
+  };
+  await renderFor([unparsedTeamShare], vi.fn(), true);
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+  expect(reason()?.textContent).toContain('Sharing a thread or warp');
+  expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
+
+  // 2. Old-daemon minimal pause_writes payload + peers with writesPaused: true.
+  const minimalResume: Item = {
+    id: 'thread:team-share-human-only:old-resume',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `team_share\n${JSON.stringify({
+      op: 'pause_writes',
+      id: 'share-old',
+      targetId: 'tid-old',
+      writesPaused: false,
+    })}`,
+    request: { id: 'thread:team-share-human-only:old-resume', question: false, reason: 'share' },
+  };
+  await renderFor([minimalResume], vi.fn(), true);
+  expect(container.querySelector('.approval-card')?.textContent).toContain('tid-old');
+  expect(reason()?.textContent).toContain('Resuming messages');
+  expect(reason()?.textContent).not.toContain(
+    'Sharing an artifact publishes it outside River Pilot',
+  );
+
+  // 3. Peers audience with writesPaused: true + cross-host callerThread + unknown forward-compat values.
+  const pausedPeersWarp: Item = {
+    id: 'thread:team-share-human-only:warp-cross',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `warp\n${JSON.stringify({
+      op: 'assign',
+      newlySharedThreads: [{ id: 'tid-9', title: 'runbook_v2' }],
+      callerThread: 'remote_caller_1',
+      shareId: 'share-p',
+      shareVersion: 2,
+      warpId: 'wid-p',
+      warpName: 'peer_warp',
+      audienceKind: 'peers',
+      permission: 'write',
+      writesPaused: true,
+      acl: [{ kind: 'peer', id: 'd3c36204ff9a' }],
+    })}`,
+    request: { id: 'thread:team-share-human-only:warp-cross', question: false, reason: 'share' },
+  };
+  await renderFor([pausedPeersWarp], vi.fn(), true);
+  const crossText = container.querySelector('.approval-card')?.textContent ?? '';
+  expect(crossText).toContain('peer_warp');
+  expect(crossText).toContain('runbook_v2');
+  expect(crossText).toContain('remote_caller_1');
+  expect(crossText).toContain('d3c36204ff9a');
+  expect(crossText).toContain('Read & message (messages paused)');
+  expect(reason()?.textContent).toContain('Moving this thread into this shared warp');
+  expect(reason()?.textContent).toContain('teammate messages are currently paused');
+
+  const futureEnumCard: Item = {
+    id: 'thread:team-share-human-only:future-enum',
+    threadId: 'thread',
+    kind: 'approval',
+    state: 'pending',
+    text: `team_share\n${JSON.stringify({
+      op: 'share',
+      targetKind: 'thread',
+      targetId: 'tid-f',
+      targetTitle: 'future_thread',
+      audienceKind: 'workspace_group',
+      permission: 'comment',
+      writesPaused: false,
+      acl: [],
+    })}`,
+    request: { id: 'thread:team-share-human-only:future-enum', question: false, reason: 'share' },
+  };
+  await renderFor([futureEnumCard], vi.fn(), true);
+  const futureText = container.querySelector('.approval-card')?.textContent ?? '';
+  expect(futureText).toContain('workspace_group');
+  expect(futureText).toContain('comment');
+  expect(futureText).not.toContain('(none)');
 });

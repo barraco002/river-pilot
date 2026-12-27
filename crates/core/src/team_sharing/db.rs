@@ -37,6 +37,16 @@ const META_DIRECTORY_OWNER: &str = "directory_owner";
 const META_DIRECTORY_LAST_SYNC_MS: &str = "directory_last_sync_ms";
 const META_HOST_CLEAR_SEQ: &str = "host_clear_seq";
 const META_PENDING_HOST_CLEAR_SEQ: &str = "pending_host_clear_seq";
+fn route_owner_key(id: &str) -> String {
+    format!("hosted_route_owner:{id}")
+}
+fn upsert_route_conn(conn: &Connection, r: &RemoteRequestRoute) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO remote_request_routes(request_id,peer_id,caller_thread_id,share_id,deadline_ms,state) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![&r.request_id, &r.peer_id, &r.caller_thread_id, &r.share_id, r.deadline_ms, &r.state],
+    )?;
+    Ok(())
+}
 const PENDING_HOST_CLEAR_MSG: &str =
     "Hosted team sharing paused: clearing this computer's shares with the team directory.";
 
@@ -62,6 +72,11 @@ CREATE INDEX IF NOT EXISTS team_reply_outbox_retry ON team_reply_outbox(next_ret
 CREATE TABLE IF NOT EXISTS share_activity(share_id TEXT PRIMARY KEY,last_read_at_ms INTEGER,last_request_at_ms INTEGER,last_request_peer TEXT);
 CREATE TABLE IF NOT EXISTS directory_share_versions(target_kind TEXT NOT NULL CHECK(target_kind IN ('thread','warp')),target_id TEXT NOT NULL,remote_share_id TEXT NOT NULL DEFAULT '',remote_version INTEGER NOT NULL DEFAULT 0,policy_version INTEGER NOT NULL DEFAULT 0,applied_remote_version INTEGER NOT NULL DEFAULT 0,revoked_remote_version INTEGER NOT NULL DEFAULT 0,applied_revoked_version INTEGER NOT NULL DEFAULT 0,local_pending INTEGER NOT NULL DEFAULT 0,pending_kind TEXT NOT NULL DEFAULT '',pending_gen INTEGER NOT NULL DEFAULT 0,pending_expected_version INTEGER,pending_observed_version INTEGER NOT NULL DEFAULT 0,ever_published INTEGER NOT NULL DEFAULT 0,cleared_unconfirmed_revoke INTEGER NOT NULL DEFAULT 0,synced_local_version INTEGER NOT NULL DEFAULT 0,policy_digest TEXT NOT NULL DEFAULT '',pending_policy_digest TEXT NOT NULL DEFAULT '',PRIMARY KEY(target_kind,target_id));
 CREATE TRIGGER IF NOT EXISTS dir_share_versions_clear_on_reset AFTER DELETE ON team_meta WHEN OLD.key='host_id' BEGIN DELETE FROM directory_share_versions; END;
+CREATE TABLE IF NOT EXISTS directory_pending_owners(target_kind TEXT NOT NULL CHECK(target_kind IN ('thread','warp')),target_id TEXT NOT NULL,owner_subject TEXT NOT NULL,pending_gen INTEGER NOT NULL DEFAULT 0,local_version INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(target_kind,target_id));
+CREATE TRIGGER IF NOT EXISTS dir_pending_owners_clear_on_reset AFTER DELETE ON team_meta WHEN OLD.key='host_id' BEGIN DELETE FROM directory_pending_owners; END;
+CREATE TABLE IF NOT EXISTS team_share_id_aliases(alias_id TEXT PRIMARY KEY,share_id TEXT NOT NULL REFERENCES team_shares(id) ON DELETE CASCADE,updated_at_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS team_share_id_aliases_share ON team_share_id_aliases(share_id);
+CREATE TRIGGER IF NOT EXISTS team_share_id_aliases_clear_on_reset AFTER DELETE ON team_meta WHEN OLD.key='host_id' BEGIN DELETE FROM team_share_id_aliases; END;
 CREATE TABLE IF NOT EXISTS hosted_peer_relays(peer_id TEXT PRIMARY KEY,relays_json TEXT NOT NULL,updated_at_ms INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS hosted_peer_relays_clear_on_reset AFTER DELETE ON team_meta WHEN OLD.key='host_id' BEGIN DELETE FROM hosted_peer_relays; END;
 ";
@@ -200,6 +215,7 @@ pub struct ShareActivity {
 
 pub struct TeamSharingDb {
     conn: Connection,
+    hosted_owner: Option<Option<String>>,
 }
 
 pub fn db_path(root: &Path) -> PathBuf {
@@ -302,6 +318,85 @@ fn owner_block_reason_conn(conn: &Connection, current_sub: Option<&str>) -> Resu
     }))
 }
 
+type Owner<'a> = Option<Option<&'a str>>;
+type Target<'a> = (&'a str, &'a str);
+type OptStr = Result<Option<String>>;
+const DIFF_OWNER_MSG: &str = "Hosted team sharing stopped: pending change belongs to a different account. Sync or clear local team history first.";
+const UNVERIFIED_MSG: &str = "Hosted team sharing stopped: local hosted share has unverified changes. Sync or clear local team history first.";
+
+fn has_table(c: &Connection, name: &str) -> Result<bool> {
+    let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)";
+    Ok(c.query_row(q, [name], |r| r.get(0))?)
+}
+fn resolve_share_id_conn(c: &Connection, id: &str) -> Result<String> {
+    if !has_table(c, "team_share_id_aliases")? {
+        return Ok(id.to_owned());
+    }
+    let q = "SELECT COALESCE((SELECT id FROM team_shares WHERE id=?1),(SELECT share_id FROM team_share_id_aliases WHERE alias_id=?1),?1)";
+    Ok(c.query_row(q, [id], |r| r.get(0))?)
+}
+fn share_aliases_conn(c: &Connection, sid: &str) -> Result<Vec<String>> {
+    if !has_table(c, "team_share_id_aliases")? {
+        return Ok(Vec::new());
+    }
+    let mut s = c.prepare("SELECT alias_id FROM team_share_id_aliases WHERE share_id=?1")?;
+    Ok(s.query_map([sid], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+fn check_hosted_mutation_tx(c: &Connection, owner: Owner<'_>) -> Result<()> {
+    let seq = read_meta_i64(c, META_PENDING_HOST_CLEAR_SEQ)?;
+    ensure!(seq == 0, "{PENDING_HOST_CLEAR_MSG}");
+    if let Some(sub) = owner {
+        let s =
+            sub.context("Hosted team sharing stopped: sign in to manage hosted team shares.")?;
+        if let Some(r) = owner_block_reason_conn(c, Some(s))? {
+            bail!("{r}");
+        }
+    }
+    Ok(())
+}
+fn verified_pending_owner_conn(c: &Connection, t: Target<'_>, pg: i64) -> OptStr {
+    if !has_table(c, "directory_pending_owners")? {
+        return Ok(None);
+    }
+    let q = "SELECT o.owner_subject FROM directory_pending_owners o JOIN directory_share_versions d USING(target_kind,target_id) WHERE o.target_kind=?1 AND o.target_id=?2 AND d.local_pending=1 AND d.pending_gen=?3 AND o.pending_gen=d.pending_gen AND o.local_version=COALESCE((SELECT version FROM team_shares WHERE target_kind=?1 AND target_id=?2 AND audience_kind!='peers'),CASE WHEN d.pending_kind='revoke' THEN d.synced_local_version ELSE (SELECT revoked_version FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2) END,d.synced_local_version)";
+    Ok(c.query_row(q, params![t.0, t.1, pg], |r| r.get(0))
+        .optional()?)
+}
+fn check_pending_owner_pre_tx(
+    tx: &Transaction<'_>,
+    t: Target<'_>,
+    pv: Option<i64>,
+    o: Owner<'_>,
+) -> Result<()> {
+    check_hosted_mutation_tx(tx, o)?;
+    let Some(Some(sub)) = o else {
+        return Ok(());
+    };
+    let cur = read_dir_ver(tx, t.0, t.1)?.unwrap_or_default();
+    if cur.pending != 0 {
+        ensure!(
+            verified_pending_owner_conn(tx, t, cur.pgen)?.as_deref() == Some(sub),
+            "{DIFF_OWNER_MSG}"
+        );
+    } else {
+        ensure!(pv.is_none_or(|v| v <= cur.synced_lv), "{UNVERIFIED_MSG}");
+    }
+    Ok(())
+}
+fn sync_pending_owner_tx(tx: &Transaction<'_>, t: Target<'_>, owner: Option<&str>) -> Result<()> {
+    if let Some(c) = read_dir_ver(tx, t.0, t.1)?.filter(|c| c.pending != 0) {
+        if let Some(o) = owner {
+            let q = "INSERT INTO directory_pending_owners(target_kind,target_id,owner_subject,pending_gen,local_version) VALUES(?1,?2,?3,?4,COALESCE((SELECT version FROM team_shares WHERE target_kind=?1 AND target_id=?2 AND audience_kind!='peers'),CASE WHEN ?6='revoke' THEN ?5 ELSE (SELECT revoked_version FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2) END,?5)) ON CONFLICT(target_kind,target_id) DO UPDATE SET owner_subject=excluded.owner_subject,pending_gen=excluded.pending_gen,local_version=excluded.local_version";
+            tx.execute(q, params![t.0, t.1, o, c.pgen, c.synced_lv, c.kind])?;
+        }
+    } else {
+        let q = "DELETE FROM directory_pending_owners WHERE target_kind=?1 AND target_id=?2";
+        tx.execute(q, params![t.0, t.1])?;
+    }
+    Ok(())
+}
+
 fn check_bind_owner_tx(tx: &Transaction<'_>, owner: &str, bind: bool) -> Result<()> {
     let owner = owner.trim();
     ensure!(
@@ -340,6 +435,84 @@ fn insert_routes_conn(conn: &Connection, routes: &[RemoteRoute]) -> Result<()> {
     Ok(())
 }
 
+fn filter_hosts_in_order(hosts: &[String], allowed_hosts: &[String]) -> Vec<String> {
+    if allowed_hosts.is_empty() {
+        let mut out = Vec::new();
+        for h in hosts {
+            if !out.contains(h) {
+                out.push(h.clone());
+            }
+        }
+        return out;
+    }
+    let present: BTreeSet<&str> = hosts.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for h in allowed_hosts {
+        if present.contains(h.as_str()) && !out.contains(h) {
+            out.push(h.clone());
+        }
+    }
+    out
+}
+
+fn prune_route_hosts_conn(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    root_share_id: &str,
+    allowed_hosts: &[String],
+    root_thread_id: Option<&str>,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let existing: Vec<(String, String, String)> = tx
+        .prepare(
+            "SELECT object_kind, object_id, host_id FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind IN ('thread','brief')",
+        )?
+        .query_map(params![namespace, root_share_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut surviving_thread_hosts = BTreeMap::new();
+    for (kind, oid, hid) in existing {
+        let decoded = super::decode_route_hosts(&hid);
+        if allowed_hosts.is_empty() {
+            if kind == "thread" {
+                surviving_thread_hosts.insert(oid, decoded);
+            }
+            continue;
+        }
+        let kept = filter_hosts_in_order(&decoded, allowed_hosts);
+        if kind == "thread" && root_thread_id == Some(oid.as_str()) {
+            let root_hosts = filter_hosts_in_order(allowed_hosts, allowed_hosts);
+            let next = super::encode_route_hosts(&root_hosts);
+            if next != hid {
+                tx.execute(
+                    "UPDATE remote_routes SET host_id=?5 WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
+                    params![namespace, root_share_id, kind, oid, next],
+                )?;
+            }
+            surviving_thread_hosts.insert(oid, root_hosts);
+            continue;
+        }
+        if kept.is_empty() {
+            tx.execute(
+                "DELETE FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
+                params![namespace, root_share_id, kind, oid],
+            )?;
+        } else {
+            let next = super::encode_route_hosts(&kept);
+            if next != hid {
+                tx.execute(
+                    "UPDATE remote_routes SET host_id=?5 WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
+                    params![namespace, root_share_id, kind, oid, next],
+                )?;
+            }
+            if kind == "thread" {
+                surviving_thread_hosts.insert(oid, kept);
+            }
+        }
+    }
+    Ok(surviving_thread_hosts)
+}
+
 fn bump_version(conn: &Connection) -> Result<i64> {
     let max_existing: i64 = conn.query_row(
         "SELECT max(coalesce((SELECT max(version) FROM team_shares),0), coalesce((SELECT max(revoked_version) FROM team_share_revocations),0))",
@@ -354,7 +527,10 @@ fn bump_version(conn: &Connection) -> Result<i64> {
     Ok(next)
 }
 
-fn normalize_acl(audience: AudienceKind, raw: Vec<AclRecipient>) -> Result<Vec<AclRecipient>> {
+pub(crate) fn normalize_acl(
+    audience: AudienceKind,
+    raw: Vec<AclRecipient>,
+) -> Result<Vec<AclRecipient>> {
     let mut out = BTreeSet::new();
     for entry in raw {
         let id = match entry.kind {
@@ -623,7 +799,10 @@ impl TeamSharingDb {
         if read_meta(&conn, META_HOST_ID)?.is_none() {
             write_meta(&conn, META_HOST_ID, host_id)?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            hosted_owner: None,
+        })
     }
 
     pub fn open_if_exists(root: &Path) -> Result<Option<Self>> {
@@ -636,6 +815,7 @@ impl TeamSharingDb {
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?,
+            hosted_owner: None,
         }))
     }
 
@@ -651,7 +831,24 @@ impl TeamSharingDb {
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?,
+            hosted_owner: None,
         }))
+    }
+
+    pub fn with_hosted_owner(mut self, owner: Option<Option<String>>) -> Self {
+        self.hosted_owner = owner;
+        self
+    }
+
+    pub fn check_hosted_mutation_for(&self, owner: Owner<'_>) -> Result<()> {
+        check_hosted_mutation_tx(&self.conn, owner)
+    }
+
+    fn write_tx_owner(&mut self) -> Result<(Transaction<'_>, Option<Option<&str>>)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Ok((tx, self.hosted_owner.as_ref().map(|o| o.as_deref())))
     }
 
     fn write_tx(&mut self) -> Result<Transaction<'_>> {
@@ -900,7 +1097,10 @@ impl TeamSharingDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
         let conn = open_conn_with_max(&path, flags, max_ver)?;
-        Ok(Some(Self { conn }))
+        Ok(Some(Self {
+            conn,
+            hosted_owner: None,
+        }))
     }
 
     /// Verifies (and optionally binds) `team_meta['directory_owner']` inside `team-sharing.sqlite`.
@@ -922,9 +1122,17 @@ impl TeamSharingDb {
     }
 
     pub fn get_share(&self, share_id: &str) -> Result<Option<TeamShare>> {
+        let resolved = resolve_share_id_conn(&self.conn, share_id)?;
         Ok(self
-            .query_shares(&format!("{SHARE_JSON_SQL} WHERE id=?1"), &[&share_id])?
+            .query_shares(&format!("{SHARE_JSON_SQL} WHERE id=?1"), &[&resolved])?
             .pop())
+    }
+
+    pub(crate) fn share_ids_with_aliases(&self, share_id: &str) -> Result<Vec<String>> {
+        let resolved = resolve_share_id_conn(&self.conn, share_id)?;
+        let mut ids = BTreeSet::from([resolved.clone(), share_id.to_owned()]);
+        ids.extend(share_aliases_conn(&self.conn, &resolved)?);
+        Ok(ids.into_iter().collect())
     }
 
     pub fn get_share_by_target(
@@ -957,12 +1165,7 @@ impl TeamSharingDb {
         let host_ids = normalize_host_ids(i.host_ids)?;
         let host_ids_json = serde_json::to_string(&host_ids)?;
         let acl = normalize_acl(i.audience_kind, i.acl)?;
-        let (now, tx) = (now_ms(), self.write_tx()?);
-        if i.audience_kind != AudienceKind::Peers
-            && read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)? > 0
-        {
-            bail!("{PENDING_HOST_CLEAR_MSG}");
-        }
+        let (now, (tx, owner_ref)) = (now_ms(), self.write_tx_owner()?);
         let q = "SELECT id,version,created_at_ms,audience_kind FROM team_shares WHERE target_kind=?1 AND target_id=?2";
         let cur: Option<(String, i64, i64, String)> = tx
             .query_row(q, params![i.target_kind.as_str(), &target_id], |r| {
@@ -970,13 +1173,27 @@ impl TeamSharingDb {
             })
             .optional()?;
         if let Some(exp) = exp {
+            let want = exp
+                .map(|(e, v)| Ok::<_, anyhow::Error>((resolve_share_id_conn(&tx, e)?, v)))
+                .transpose()?;
             let got = cur.as_ref().map(|(id, v, _, _)| (id.as_str(), *v));
-            ensure!(got == exp, "{STALE_SHARE}");
+            ensure!(
+                got == want.as_ref().map(|(id, v)| (id.as_str(), *v)),
+                "{STALE_SHARE}"
+            );
         }
         let prev_non_peers = cur
             .as_ref()
             .filter(|(_, _, _, aud)| aud != "peers")
-            .map(|(id, _, _, _)| id.clone());
+            .map(|(_, v, _, _)| *v);
+        if i.audience_kind != AudienceKind::Peers || prev_non_peers.is_some() {
+            check_pending_owner_pre_tx(
+                &tx,
+                (i.target_kind.as_str(), &target_id),
+                prev_non_peers,
+                owner_ref,
+            )?;
+        }
         let def = || (i.id.unwrap_or_else(|| Uuid::new_v4().to_string()), now);
         let (id, created_at_ms) = cur.map(|(id, _, ts, _)| (id, ts)).unwrap_or_else(def);
         let version = bump_version(&tx)?;
@@ -1004,7 +1221,8 @@ impl TeamSharingDb {
                 op,
                 None,
                 version,
-                None,
+                prev_non_peers,
+                owner_ref,
             )?;
         }
         tx.commit()?;
@@ -1015,11 +1233,12 @@ impl TeamSharingDb {
         self.pause_if(share_id, paused, None)
     }
     pub(crate) fn pause_if(&mut self, id: &str, p: bool, exp: Option<i64>) -> OptShare {
-        let tx = self.write_tx()?;
+        let (tx, owner_ref) = self.write_tx_owner()?;
+        let resolved = resolve_share_id_conn(&tx, id)?;
         let cur: Option<(i64, String, String, String)> = tx
             .query_row(
                 "SELECT version,target_kind,target_id,audience_kind FROM team_shares WHERE id=?1",
-                [id],
+                [&resolved],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -1030,14 +1249,25 @@ impl TeamSharingDb {
         let Some((prev_ver, tk, tid, aud)) = cur else {
             return Ok(None);
         };
+        if aud != "peers" {
+            check_pending_owner_pre_tx(&tx, (&tk, &tid), Some(prev_ver), owner_ref)?;
+        }
         let ver = bump_version(&tx)?;
         let q = "UPDATE team_shares SET writes_paused=?2,version=?3,updated_at_ms=?4 WHERE id=?1";
-        tx.execute(q, params![id, i64::from(p), ver, now_ms()])?;
+        tx.execute(q, params![&resolved, i64::from(p), ver, now_ms()])?;
         if aud != "peers" {
-            Self::mark_dir_pending_tx(&tx, (&tk, &tid), "pause", None, ver, Some(prev_ver))?;
+            Self::mark_dir_pending_tx(
+                &tx,
+                (&tk, &tid),
+                "pause",
+                None,
+                ver,
+                Some(prev_ver),
+                owner_ref,
+            )?;
         }
         tx.commit()?;
-        self.get_share(id)
+        self.get_share(&resolved)
     }
 
     fn record_local_revocation(
@@ -1061,7 +1291,9 @@ impl TeamSharingDb {
         fallback_remote_id: Option<&str>,
         local_ver: i64,
         prev_local_ver: Option<i64>,
+        hosted_owner: Option<Option<&str>>,
     ) -> Result<i64> {
+        check_hosted_mutation_tx(tx, hosted_owner)?;
         let cur = read_dir_ver(tx, kind, tid)?.unwrap_or_default();
         let next_gen = cur.pgen.saturating_add(1);
         let revoked_locally = op_kind == "revoke";
@@ -1076,6 +1308,7 @@ impl TeamSharingDb {
                 "INSERT INTO directory_share_versions(target_kind,target_id,remote_share_id,remote_version,revoked_remote_version,local_pending,pending_kind,pending_gen,pending_expected_version,pending_observed_version,ever_published,synced_local_version,pending_policy_digest) VALUES(?1,?2,'',0,0,0,'',?3,NULL,0,0,?4,'') ON CONFLICT(target_kind,target_id) DO UPDATE SET remote_share_id='',local_pending=0,pending_kind='',pending_gen=excluded.pending_gen,pending_expected_version=NULL,pending_observed_version=0,ever_published=0,synced_local_version=excluded.synced_local_version,pending_policy_digest=''",
                 params![kind, tid, next_gen, local_ver],
             )?;
+            sync_pending_owner_tx(tx, (kind, tid), None)?;
             return Ok(next_gen);
         }
         let rollback_dirty = prev_local_ver.is_some_and(|pv| pv > cur.synced_lv);
@@ -1116,41 +1349,53 @@ impl TeamSharingDb {
             "INSERT INTO directory_share_versions(target_kind,target_id,remote_share_id,remote_version,revoked_remote_version,local_pending,pending_kind,pending_gen,pending_expected_version,pending_observed_version,ever_published,cleared_unconfirmed_revoke,synced_local_version,pending_policy_digest) VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?12,?9,0,?10,?11) ON CONFLICT(target_kind,target_id) DO UPDATE SET remote_share_id=excluded.remote_share_id,revoked_remote_version=MAX(revoked_remote_version,excluded.revoked_remote_version),local_pending=1,pending_kind=excluded.pending_kind,pending_gen=excluded.pending_gen,pending_expected_version=excluded.pending_expected_version,pending_observed_version=excluded.pending_observed_version,synced_local_version=excluded.synced_local_version,pending_policy_digest=excluded.pending_policy_digest",
             params![kind, tid, rid, cur.rv, next_rev, next_kind, next_gen, exp_ver, cur.ever_pub, local_ver, next_pdig, observed_ver],
         )?;
+        if let Some(Some(owner)) = hosted_owner {
+            sync_pending_owner_tx(tx, (kind, tid), Some(owner))?;
+        }
         Ok(next_gen)
     }
 
-    fn revoke_row(tx: &Transaction<'_>, sid: &str, kind: &str, tid: &str) -> Result<(i64, i64)> {
-        let aud: Option<String> = tx
+    fn revoke_row(
+        tx: &Transaction<'_>,
+        sid: &str,
+        (kind, tid): (&str, &str),
+        owner: Option<Option<&str>>,
+    ) -> Result<(i64, i64)> {
+        let row: Option<(String, i64)> = tx
             .query_row(
-                "SELECT audience_kind FROM team_shares WHERE id=?1",
+                "SELECT audience_kind, version FROM team_shares WHERE id=?1",
                 [sid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        if let Some((_, prev_ver)) = row.as_ref().filter(|(a, _)| a != "peers") {
+            check_pending_owner_pre_tx(tx, (kind, tid), Some(*prev_ver), owner)?;
+        }
         let (ver, at) = (bump_version(tx)?, now_ms());
         tx.execute("DELETE FROM team_shares WHERE id=?1", [sid])?;
         tx.execute("DELETE FROM share_activity WHERE share_id=?1", [sid])?;
         Self::record_local_revocation(tx, kind, tid, ver, at)?;
-        if aud.as_deref().is_some_and(|a| a != "peers") {
-            Self::mark_dir_pending_tx(tx, (kind, tid), "revoke", None, ver, None)?;
+        if row.as_ref().is_some_and(|(a, _)| a != "peers") {
+            Self::mark_dir_pending_tx(tx, (kind, tid), "revoke", None, ver, None, owner)?;
         }
         Ok((ver, at))
     }
 
-    /// Unconditionally revokes `share_id`, cascading ACL deletion and bumping `share_set_version`.
+    /// Unconditionally revokes `share_id` (resolving rekey aliases), cascading ACL/alias deletion.
     pub fn revoke_share(&mut self, share_id: &str) -> Result<Option<ShareRevocation>> {
         self.durable(|db| {
-            let tx = db.write_tx()?;
+            let (tx, owner) = db.write_tx_owner()?;
+            let resolved = resolve_share_id_conn(&tx, share_id)?;
             let q = "SELECT target_kind,target_id FROM team_shares WHERE id=?1";
             let row: Option<(String, String)> = tx
-                .query_row(q, [share_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(q, [&resolved], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
             let Some((kind_raw, target_id)) = row else {
                 return Ok(None);
             };
             let target_kind = ShareTargetKind::parse(&kind_raw)?;
             let (revoked_version, revoked_at_ms) =
-                Self::revoke_row(&tx, share_id, &kind_raw, &target_id)?;
+                Self::revoke_row(&tx, &resolved, (&kind_raw, &target_id), owner)?;
             tx.commit()?;
             Ok(Some(ShareRevocation {
                 target_kind,
@@ -1359,6 +1604,10 @@ impl TeamSharingDb {
         )
     }
 
+    pub fn directory_pending_owner(&self, k: ShareTargetKind, tid: &str, pg: i64) -> OptStr {
+        verified_pending_owner_conn(&self.conn, (k.as_str(), tid), pg)
+    }
+
     /// Atomically verifies `pending_gen` is still current and durably claims an outbound
     /// Coordinator publish before awaiting network I/O (`ever_published=1`, never fabricating
     /// a local UUID as `remote_share_id`); returns `false` if superseded or revoked.
@@ -1407,7 +1656,8 @@ impl TeamSharingDb {
         op_kind: &str,
     ) -> Result<bool> {
         self.durable(|db| {
-            let (tx, tk) = (db.write_tx()?, kind.as_str());
+            let ((tx, owner_ref), tk) = (db.write_tx_owner()?, kind.as_str());
+            check_hosted_mutation_tx(&tx, owner_ref)?;
             let Some(mut cur) = read_dir_ver(&tx, tk, target_id)? else {
                 return Ok(false);
             };
@@ -1494,9 +1744,73 @@ impl TeamSharingDb {
                 "UPDATE directory_share_versions SET remote_share_id=?3,remote_version=?4,policy_version=?5,revoked_remote_version=?6,applied_revoked_version=?7,local_pending=?8,pending_kind=?9,pending_gen=?15,pending_expected_version=?10,pending_observed_version=?14,ever_published=?11,cleared_unconfirmed_revoke=?16,policy_digest=?12,pending_policy_digest=?13 WHERE target_kind=?1 AND target_id=?2",
                 params![tk, target_id, cur.rid, cur.rv, cur.policy_rv, cur.rev, cur.applied_rev, cur.pending, cur.kind, cur.exp_ver, cur.ever_pub, cur.policy_digest, cur.pending_digest, cur.observed_ver, cur.pgen, cur.cleared_unconfirmed_revoke],
             )?;
+            sync_pending_owner_tx(&tx, (tk, target_id), owner_ref.flatten())?;
             tx.commit()?;
             Ok(allow_clear)
         })
+    }
+
+    pub fn drop_mismatched_pending_owners(&mut self, active_owner: &str) -> Result<Vec<String>> {
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let mut dropped = Vec::new();
+            Self::drop_mismatched_pending_owners_tx(&tx, active_owner, &mut dropped)?;
+            tx.commit()?;
+            Ok(dropped)
+        })
+    }
+    fn clear_unverified_dir_ver_tx(
+        tx: &Transaction<'_>,
+        t: Target<'_>,
+        lv: i64,
+        purged: bool,
+    ) -> Result<()> {
+        let d = read_dir_ver(tx, t.0, t.1)?.unwrap_or_default();
+        if !purged && d.applied_rev == 0 {
+            let q = "DELETE FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2";
+            tx.execute(q, params![t.0, t.1])?;
+        }
+        let q = if d.rv == 0 && d.applied_rv == 0 && d.rid.is_empty() && d.applied_rev == 0 {
+            "DELETE FROM directory_share_versions WHERE target_kind=?1 AND target_id=?2 AND ?3=?3"
+        } else if purged {
+            "UPDATE directory_share_versions SET revoked_remote_version=MAX(revoked_remote_version,remote_version,applied_remote_version),applied_revoked_version=MAX(applied_revoked_version,remote_version,applied_remote_version),local_pending=0,pending_kind='',pending_gen=pending_gen+1,pending_expected_version=NULL,pending_observed_version=0,cleared_unconfirmed_revoke=0,synced_local_version=?3,policy_digest='',pending_policy_digest='' WHERE target_kind=?1 AND target_id=?2"
+        } else {
+            "UPDATE directory_share_versions SET remote_version=applied_revoked_version,policy_version=applied_revoked_version,applied_remote_version=0,revoked_remote_version=applied_revoked_version,local_pending=0,pending_kind='',pending_gen=pending_gen+1,pending_expected_version=NULL,pending_observed_version=0,cleared_unconfirmed_revoke=0,synced_local_version=?3,policy_digest='',pending_policy_digest='' WHERE target_kind=?1 AND target_id=?2"
+        };
+        tx.execute(q, params![t.0, t.1, lv])?;
+        sync_pending_owner_tx(tx, t, None)
+    }
+    fn drop_mismatched_pending_owners_tx(
+        tx: &Transaction<'_>,
+        owner: &str,
+        rev: &mut Vec<String>,
+    ) -> Result<bool> {
+        check_hosted_mutation_tx(tx, Some(Some(owner)))?;
+        const SQL: &str = "SELECT s.target_kind,s.target_id FROM team_shares s LEFT JOIN directory_share_versions d USING(target_kind,target_id) WHERE s.audience_kind!='peers' AND (d.target_id IS NULL OR (d.local_pending=0 AND s.version>d.synced_local_version)) UNION SELECT d.target_kind,d.target_id FROM directory_share_versions d WHERE d.local_pending=1 AND NOT EXISTS(SELECT 1 FROM directory_pending_owners o WHERE o.target_kind=d.target_kind AND o.target_id=d.target_id AND o.owner_subject=?1 AND o.pending_gen=d.pending_gen AND o.local_version=COALESCE((SELECT version FROM team_shares s WHERE s.target_kind=d.target_kind AND s.target_id=d.target_id AND s.audience_kind!='peers'),CASE WHEN d.pending_kind='revoke' THEN d.synced_local_version ELSE (SELECT revoked_version FROM team_share_revocations r WHERE r.target_kind=d.target_kind AND r.target_id=d.target_id) END,d.synced_local_version))";
+        let rows: Vec<(String, String)> = tx
+            .prepare(SQL)?
+            .query_map([owner], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut changed = false;
+        for (tk, tid) in rows {
+            let q = "SELECT id FROM team_shares WHERE target_kind=?1 AND target_id=?2 AND audience_kind!='peers'";
+            if let Some(sid) = tx
+                .query_row(q, params![&tk, &tid], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                rev.extend(share_aliases_conn(tx, &sid)?);
+                rev.push(sid.clone());
+                tx.execute("DELETE FROM team_shares WHERE id=?1", [&sid])?;
+                tx.execute("DELETE FROM share_activity WHERE share_id=?1", [&sid])?;
+                let _ = bump_version(tx)?;
+                changed = true;
+            }
+            let lv = read_meta_i64(tx, META_SHARE_SET_VERSION)?;
+            Self::clear_unverified_dir_ver_tx(tx, (&tk, &tid), lv, false)?;
+        }
+        let q = "DELETE FROM directory_pending_owners WHERE owner_subject!=?1 OR NOT EXISTS(SELECT 1 FROM directory_share_versions d WHERE d.target_kind=directory_pending_owners.target_kind AND d.target_id=directory_pending_owners.target_id AND d.local_pending=1)";
+        tx.execute(q, [owner])?;
+        Ok(changed)
     }
 
     /// Enqueues any pre-upgrade or rollback-created/edited/revoked non-`Peers` share so
@@ -1552,11 +1866,13 @@ impl TeamSharingDb {
         at: i64,
         revoked: &mut Vec<String>,
     ) -> Result<i64> {
+        let aliases = share_aliases_conn(tx, &sid)?;
         tx.execute("DELETE FROM team_shares WHERE id=?1", [&sid])?;
         tx.execute("DELETE FROM share_activity WHERE share_id=?1", [&sid])?;
         let lv = bump_version(tx)?;
         Self::record_local_revocation(tx, tk, tid, lv, at)?;
         revoked.push(sid);
+        revoked.extend(aliases);
         Ok(lv)
     }
 
@@ -1587,6 +1903,7 @@ impl TeamSharingDb {
             "INSERT INTO directory_share_versions(target_kind,target_id,remote_share_id,remote_version,policy_version,applied_remote_version,revoked_remote_version,applied_revoked_version,local_pending,pending_kind,pending_gen,pending_observed_version,ever_published,cleared_unconfirmed_revoke,synced_local_version,policy_digest,pending_policy_digest) VALUES(?1,?2,?3,?4,?4,?4,?5,?5,0,'',1,0,?8,0,?6,?7,'') ON CONFLICT(target_kind,target_id) DO UPDATE SET remote_share_id=excluded.remote_share_id,remote_version=MAX(remote_version,excluded.remote_version),policy_version=MAX(policy_version,excluded.policy_version),applied_remote_version=MAX(applied_remote_version,excluded.applied_remote_version),revoked_remote_version=CASE WHEN excluded.revoked_remote_version>0 THEN MAX(revoked_remote_version,excluded.revoked_remote_version) ELSE 0 END,applied_revoked_version=CASE WHEN excluded.applied_revoked_version>0 THEN MAX(applied_revoked_version,excluded.applied_revoked_version) ELSE 0 END,local_pending=0,pending_kind='',pending_gen=pending_gen+1,pending_observed_version=0,ever_published=excluded.ever_published,cleared_unconfirmed_revoke=0,synced_local_version=excluded.synced_local_version,policy_digest=excluded.policy_digest,pending_policy_digest=''",
             params![tk, tid, rid, rv, rev_v, lv, digest, ever_pub],
         )?;
+        sync_pending_owner_tx(tx, (tk, tid), None)?;
         Ok(())
     }
 
@@ -1596,7 +1913,6 @@ impl TeamSharingDb {
         tk: &str,
         old_id: Option<&str>,
         paused: bool,
-        revoked_ids: &mut Vec<String>,
     ) -> Result<i64> {
         let hosts_json = serde_json::to_string(&normalize_host_ids(s.host_ids.clone())?)?;
         let acl = normalize_acl(
@@ -1609,15 +1925,22 @@ impl TeamSharingDb {
                 })
                 .collect(),
         )?;
+        let mut rekey_aliases = Vec::new();
         if let Some(old) = old_id.filter(|o| *o != s.id) {
+            rekey_aliases = share_aliases_conn(tx, old)?;
+            rekey_aliases.push(old.to_owned());
             tx.execute("DELETE FROM team_shares WHERE id=?1", [old])?;
-            revoked_ids.push(old.to_owned());
         }
         let lv = bump_version(tx)?;
         tx.execute(
             "INSERT INTO team_shares(id,target_kind,target_id,host_ids_json,audience_kind,permission,writes_paused,version,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(target_kind,target_id) DO UPDATE SET id=excluded.id,host_ids_json=excluded.host_ids_json,audience_kind=excluded.audience_kind,permission=excluded.permission,writes_paused=excluded.writes_paused,version=excluded.version,updated_at_ms=excluded.updated_at_ms",
             params![&s.id, tk, &s.target_id, &hosts_json, s.audience_kind.as_str(), s.permission.as_str(), i64::from(paused), lv, s.created_at_ms, s.updated_at_ms],
         )?;
+        let at = now_ms();
+        let aq = "INSERT INTO team_share_id_aliases(alias_id,share_id,updated_at_ms) VALUES(?1,?2,?3) ON CONFLICT(alias_id) DO UPDATE SET share_id=excluded.share_id,updated_at_ms=excluded.updated_at_ms";
+        for a in rekey_aliases.into_iter().filter(|a| a != &s.id) {
+            tx.execute(aq, params![&a, &s.id, at])?;
+        }
         Self::replace_email_acl_tx(tx, &s.id, acl.iter().map(|r| r.id.as_str()))?;
         tx.execute(
             "DELETE FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2",
@@ -1729,7 +2052,11 @@ impl TeamSharingDb {
             if read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)? > 0 {
                 bail!("{PENDING_HOST_CLEAR_MSG}");
             }
+            let (mut revoked_ids, mut updated_ids, mut revoked_pending) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let (mut changed, mut all_applied) = (false, true);
             if let Some(owner) = owner {
+                changed |= Self::drop_mismatched_pending_owners_tx(&tx, owner, &mut revoked_ids)?;
                 let has_hosted: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM team_shares WHERE audience_kind!='peers') OR EXISTS(SELECT 1 FROM directory_share_versions)",
                     [],
@@ -1738,9 +2065,6 @@ impl TeamSharingDb {
                 let bind = remote_version > 0 || !shares.is_empty() || !revocations.is_empty() || has_hosted;
                 check_bind_owner_tx(&tx, owner, bind)?;
             }
-            let (mut revoked_ids, mut updated_ids, mut revoked_pending) =
-                (Vec::new(), Vec::new(), Vec::new());
-            let (mut changed, mut all_applied) = (false, true);
             let local_applied = read_meta_i64(&tx, META_APPLIED_VERSION)?;
             let max_dir_remote: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(MAX(remote_version, revoked_remote_version)), 0) FROM directory_share_versions",
@@ -1816,6 +2140,7 @@ impl TeamSharingDb {
                             "UPDATE directory_share_versions SET remote_share_id=?3,remote_version=MAX(remote_version,?4),local_pending=1,pending_kind='revoke',pending_gen=pending_gen+1,ever_published=1,cleared_unconfirmed_revoke=0 WHERE target_kind=?1 AND target_id=?2",
                             params![tk, tid, &s.id, s.version],
                         )?;
+                        sync_pending_owner_tx(&tx, (tk, tid), owner)?;
                     }
                     continue;
                 }
@@ -1826,15 +2151,15 @@ impl TeamSharingDb {
                     && let Some(rev_lv) = tx
                         .query_row("SELECT revoked_version FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2", params![tk, tid], |r| r.get::<_, i64>(0))
                         .optional()?
-                        .filter(|rv| *rv > d.synced_lv || d.cleared_unconfirmed_revoke != 0)
+                        .filter(|rv| d.cleared_unconfirmed_revoke != 0 || (owner.is_none() && *rv > d.synced_lv))
                 {
-                    Self::mark_dir_pending_tx(&tx, (tk, tid), "revoke", Some(&s.id), rev_lv, None)?;
+                    Self::mark_dir_pending_tx(&tx, (tk, tid), "revoke", Some(&s.id), rev_lv, None, owner.map(Some))?;
                     all_applied = false;
                     continue;
                 }
                 if rolled_back_edit {
                     let lv = cur_local.as_ref().map_or(local_ver, |(.., lv, _)| *lv);
-                    Self::mark_dir_pending_tx(&tx, (tk, tid), "upsert", None, lv, None)?;
+                    Self::mark_dir_pending_tx(&tx, (tk, tid), "upsert", None, lv, None, owner.map(Some))?;
                 }
                 let pkind = if rolled_back_edit { "upsert" } else { d.kind.as_str() };
                 let snap_digest = share_policy_digest(s.audience_kind, s.permission, &s.host_ids, &s.emails);
@@ -1856,6 +2181,7 @@ impl TeamSharingDb {
                                 "UPDATE directory_share_versions SET local_pending=0,pending_kind='',policy_version=MAX(policy_version,?3),synced_local_version=?4,policy_digest='',pending_policy_digest='' WHERE target_kind=?1 AND target_id=?2",
                                 params![tk, tid, s.version, local_ver],
                             )?;
+                            sync_pending_owner_tx(&tx, (tk, tid), None)?;
                         }
                         continue;
                     }
@@ -1906,13 +2232,14 @@ impl TeamSharingDb {
                             "UPDATE directory_share_versions SET remote_share_id=CASE WHEN ?3!='' AND ?4>=remote_version THEN ?3 ELSE remote_share_id END,policy_version=MAX(policy_version,?4),applied_remote_version=MAX(applied_remote_version,?5),pending_expected_version=CASE WHEN local_pending=1 AND ?6>0 THEN MAX(COALESCE(pending_expected_version,0),?6) ELSE pending_expected_version END,pending_observed_version=MAX(pending_observed_version,?5),pending_gen=pending_gen+?7,synced_local_version=MAX(synced_local_version,?8),pending_policy_digest=?9,ever_published=1 WHERE target_kind=?1 AND target_id=?2",
                             params![tk, tid, &s.id, s.version, app_v, exp_v, gen_bump, next_synced, &next_pdig],
                         )?;
+                        sync_pending_owner_tx(&tx, (tk, tid), owner)?;
                         continue;
                     }
                     if d.pending != 0 && d.kind == "pause" && !rolled_back_edit && !stale_vs_ack {
                         let keep_paused =
                             cur_local.as_ref().is_some_and(|(_, _, _, lp, ..)| *lp != 0) || s.writes_paused;
                         let old_id = cur_local.as_ref().map(|(id, ..)| id.as_str());
-                        local_ver = Self::write_remote_share_tx(&tx, s, tk, old_id, keep_paused, &mut revoked_ids)?;
+                        local_ver = Self::write_remote_share_tx(&tx, s, tk, old_id, keep_paused)?;
                         if keep_paused == s.writes_paused {
                             Self::save_dir_ver(&tx, (tk, tid), &s.id, (s.version, 0, local_ver), &snap_digest)?;
                         } else {
@@ -1921,6 +2248,7 @@ impl TeamSharingDb {
                                 "UPDATE directory_share_versions SET remote_share_id=?3,remote_version=MAX(remote_version,?4),policy_version=MAX(policy_version,?4),pending_expected_version=MAX(COALESCE(pending_expected_version,0),?4),pending_gen=pending_gen+1,ever_published=1,synced_local_version=?5,policy_digest=?6 WHERE target_kind=?1 AND target_id=?2",
                                 params![tk, tid, &s.id, s.version, local_ver, &snap_digest],
                             )?;
+                            sync_pending_owner_tx(&tx, (tk, tid), owner)?;
                         }
                         updated_ids.push(s.id.clone());
                         changed = true;
@@ -1974,6 +2302,7 @@ impl TeamSharingDb {
                         "UPDATE directory_share_versions SET remote_share_id=CASE WHEN ?3!='' AND ?4>=remote_version THEN ?3 ELSE remote_share_id END,remote_version=MAX(remote_version,?4),policy_version=MAX(policy_version,?4),local_pending=CASE WHEN ?7!=0 THEN 1 ELSE local_pending END,pending_kind=CASE WHEN ?7!=0 THEN 'revoke' ELSE pending_kind END,pending_expected_version=CASE WHEN ?7!=0 OR local_pending=1 THEN MAX(COALESCE(pending_expected_version,0),?4) ELSE pending_expected_version END,pending_gen=pending_gen+?6,ever_published=1,synced_local_version=?5,policy_digest=?8,pending_policy_digest=?9 WHERE target_kind=?1 AND target_id=?2",
                         params![tk, tid, &s.id, s.version, synced_v, gen_bump, i64::from(promote_revoke), &snap_digest, &next_pdig],
                     )?;
+                    sync_pending_owner_tx(&tx, (tk, tid), owner)?;
                     continue;
                 }
                 if d.applied_rv > 0
@@ -2001,7 +2330,7 @@ impl TeamSharingDb {
                     continue;
                 }
                 let old_id = cur_local.as_ref().map(|(id, ..)| id.as_str());
-                local_ver = Self::write_remote_share_tx(&tx, s, tk, old_id, s.writes_paused, &mut revoked_ids)?;
+                local_ver = Self::write_remote_share_tx(&tx, s, tk, old_id, s.writes_paused)?;
                 Self::save_dir_ver(&tx, (tk, tid), &s.id, (s.version, 0, local_ver), &snap_digest)?;
                 updated_ids.push(s.id.clone());
                 changed = true;
@@ -2021,6 +2350,7 @@ impl TeamSharingDb {
                             "UPDATE directory_share_versions SET local_pending=0,pending_kind='',ever_published=0,cleared_unconfirmed_revoke=1,pending_observed_version=0,pending_gen=pending_gen+1,pending_policy_digest='' WHERE target_kind=?1 AND target_id=?2",
                             params![&tk, &tid],
                         )?;
+                        sync_pending_owner_tx(&tx, (&tk, &tid), None)?;
                     }
                 }
             }
@@ -2138,33 +2468,52 @@ impl TeamSharingDb {
         if current_ver.is_some_and(|v| v > s.min_version) {
             return Ok(());
         }
-        if !s.allowed_hosts.is_empty() {
-            let allow: BTreeSet<&str> = s.allowed_hosts.iter().map(String::as_str).collect();
-            let existing: Vec<(String, String, String)> = tx
-                .prepare(
-                    "SELECT object_kind, object_id, host_id FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind IN ('thread','brief')",
-                )?
-                .query_map(params![s.namespace, s.root_share_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            for (kind, oid, hid) in existing {
-                if kind == "thread" && s.root_thread_id == Some(oid.as_str()) {
-                    continue;
-                }
-                if !allow.contains(hid.as_str()) {
-                    tx.execute(
-                        "DELETE FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
-                        params![s.namespace, s.root_share_id, kind, oid],
-                    )?;
-                }
-            }
-        }
+        let existing_thread_hosts = prune_route_hosts_conn(
+            &tx,
+            s.namespace,
+            s.root_share_id,
+            s.allowed_hosts,
+            s.root_thread_id,
+        )?;
         tx.execute(
             "UPDATE remote_routes SET version = MAX(version, ?3) WHERE namespace=?1 AND root_share_id=?2",
             params![s.namespace, s.root_share_id, s.min_version],
         )?;
-        insert_routes_conn(&tx, s.routes)?;
+        let routes: Vec<RemoteRoute> = s
+            .routes
+            .iter()
+            .filter_map(|r| {
+                if r.object_kind == "thread" {
+                    let mut merged = Vec::new();
+                    if s.root_thread_id == Some(r.object_id.as_str()) {
+                        merged.extend_from_slice(s.allowed_hosts);
+                    }
+                    if let Some(existing) = existing_thread_hosts.get(&r.object_id) {
+                        merged.extend_from_slice(existing);
+                    }
+                    merged.extend(super::decode_route_hosts(&r.host_id));
+                    let kept = filter_hosts_in_order(&merged, s.allowed_hosts);
+                    if kept.is_empty() {
+                        return s.allowed_hosts.is_empty().then(|| r.clone());
+                    }
+                    let mut out = r.clone();
+                    out.host_id = super::encode_route_hosts(&kept);
+                    return Some(out);
+                }
+                if r.object_kind == "brief" {
+                    let decoded = super::decode_route_hosts(&r.host_id);
+                    let kept = filter_hosts_in_order(&decoded, s.allowed_hosts);
+                    if kept.is_empty() {
+                        return s.allowed_hosts.is_empty().then(|| r.clone());
+                    }
+                    let mut out = r.clone();
+                    out.host_id = super::encode_route_hosts(&kept);
+                    return Some(out);
+                }
+                Some(r.clone())
+            })
+            .collect();
+        insert_routes_conn(&tx, &routes)?;
         tx.commit()?;
         Ok(())
     }
@@ -2228,23 +2577,7 @@ impl TeamSharingDb {
                 params![namespace, sid, ver],
             )?;
             if !host_ids.is_empty() {
-                let allow: BTreeSet<&str> = host_ids.iter().map(String::as_str).collect();
-                let cached: Vec<(String, String, String)> = tx
-                    .prepare(
-                        "SELECT object_kind, object_id, host_id FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind IN ('thread','brief')",
-                    )?
-                    .query_map(params![namespace, sid], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                for (kind, oid, hid) in cached {
-                    if !allow.contains(hid.as_str()) {
-                        tx.execute(
-                            "DELETE FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
-                            params![namespace, sid, kind, oid],
-                        )?;
-                    }
-                }
+                let _ = prune_route_hosts_conn(&tx, namespace, sid, host_ids, None)?;
             }
         }
         let fresh_routes: Vec<RemoteRoute> = routes
@@ -2287,17 +2620,48 @@ impl TeamSharingDb {
     }
 
     pub fn upsert_request_route(&mut self, r: &RemoteRequestRoute) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO remote_request_routes(request_id,peer_id,caller_thread_id,share_id,deadline_ms,state) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![&r.request_id, &r.peer_id, &r.caller_thread_id, &r.share_id, r.deadline_ms, &r.state],
-        )?;
-        Ok(())
+        upsert_route_conn(&self.conn, r)
     }
 
     /// Commits a pending outbound request route via `TeamSharingDb::durable` (`synchronous=FULL`,
     /// macOS `fullfsync=ON`, and WAL checkpoint) so power loss cannot lose an accepted reply route.
     pub fn upsert_request_route_durable(&mut self, r: &RemoteRequestRoute) -> Result<()> {
-        self.durable(|db| db.upsert_request_route(r))
+        self.upsert_hosted_request_route_durable(r, None)
+    }
+
+    pub(crate) fn upsert_hosted_request_route_durable(
+        &mut self,
+        r: &RemoteRequestRoute,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            upsert_route_conn(&tx, r)?;
+            if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+                write_meta(&tx, &route_owner_key(&r.request_id), o)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn hosted_request_route_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(read_meta(&self.conn, &route_owner_key(id))?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()))
+    }
+
+    pub(crate) fn mark_request_route_delivered(&mut self, r: &RemoteRequestRoute) -> Result<()> {
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            upsert_route_conn(&tx, r)?;
+            tx.execute(
+                "DELETE FROM team_meta WHERE key=?1",
+                [route_owner_key(&r.request_id)],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn get_request_route(&self, id: &str) -> Result<Option<RemoteRequestRoute>> {
@@ -2308,10 +2672,16 @@ impl TeamSharingDb {
     }
 
     pub fn delete_request_route(&mut self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM remote_request_routes WHERE request_id=?1",
-            [id],
-        )? > 0)
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let n = tx.execute(
+                "DELETE FROM remote_request_routes WHERE request_id=?1",
+                [id],
+            )?;
+            tx.execute("DELETE FROM team_meta WHERE key=?1", [route_owner_key(id)])?;
+            tx.commit()?;
+            Ok(n > 0)
+        })
     }
 
     pub fn upsert_hosted_peer_relays(&mut self, peer_id: &str, relays: &[String]) -> Result<()> {
@@ -2354,11 +2724,18 @@ impl TeamSharingDb {
         )?)
     }
 
-    pub fn prune_expired_pending_hosted_routes(&mut self, now: i64) -> Result<Option<i64>> {
-        self.conn.execute(
-            "DELETE FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms<=?1",
-            [now],
-        )?;
+    pub(crate) fn expired_pending_hosted_routes(
+        &self,
+        now: i64,
+    ) -> Result<Vec<RemoteRequestRoute>> {
+        query_json(
+            &self.conn,
+            "SELECT json_object('requestId',request_id,'peerId',peer_id,'callerThreadId',caller_thread_id,'shareId',share_id,'deadlineMs',deadline_ms,'state',state) FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms<=?1",
+            &[&now],
+        )
+    }
+
+    pub(crate) fn next_pending_hosted_route_deadline(&self) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MIN(deadline_ms) FROM remote_request_routes WHERE state='pending_hosted'",
             [],
@@ -2439,7 +2816,7 @@ impl TeamSharingDb {
             let prev_pending_seq = read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)?;
             let needs_server_clear =
                 prev_owner.is_some() || prev_applied > 0 || had_server_state || prev_pending_seq > 0;
-            tx.execute_batch("DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM directory_share_versions; DELETE FROM hosted_peer_relays; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
+            tx.execute_batch("DELETE FROM team_share_id_aliases; DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM directory_share_versions; DELETE FROM directory_pending_owners; DELETE FROM hosted_peer_relays; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
             write_meta(&tx, META_SHARE_SET_VERSION, &next_ver.to_string())?;
             if let Some(host) = host_id {
                 write_meta(&tx, META_HOST_ID, &host)?;
@@ -2471,13 +2848,26 @@ impl TeamSharingDb {
 
     pub(crate) fn purge_thread(&mut self, thread_id: &str) -> Result<()> {
         self.durable(|db| {
-            let tx = db.write_tx()?;
-            let q = "SELECT id FROM team_shares WHERE target_kind='thread' AND target_id=?1";
-            if let Some(sid) = tx
-                .query_row(q, [thread_id], |r| r.get::<_, String>(0))
+            let (tx, owner_ref) = db.write_tx_owner()?;
+            let t = ("thread", thread_id);
+            let q = "SELECT id, audience_kind, version FROM team_shares WHERE target_kind='thread' AND target_id=?1";
+            if let Some((sid, aud, pv)) = tx
+                .query_row(q, [thread_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+                })
                 .optional()?
             {
-                Self::revoke_row(&tx, &sid, "thread", thread_id)?;
+                if aud == "peers"
+                    || check_pending_owner_pre_tx(&tx, t, Some(pv), owner_ref).is_ok()
+                {
+                    Self::revoke_row(&tx, &sid, t, owner_ref)?;
+                } else {
+                    let (ver, at) = (bump_version(&tx)?, now_ms());
+                    tx.execute("DELETE FROM team_shares WHERE id=?1", [&sid])?;
+                    tx.execute("DELETE FROM share_activity WHERE share_id=?1", [&sid])?;
+                    Self::record_local_revocation(&tx, "thread", thread_id, ver, at)?;
+                    Self::clear_unverified_dir_ver_tx(&tx, t, ver, true)?;
+                }
             }
             let r1 = "DELETE FROM remote_request_routes WHERE caller_thread_id=?1";
             let r2 = "DELETE FROM remote_routes WHERE object_kind='thread' AND object_id=?1";
@@ -2518,7 +2908,7 @@ impl TeamSharingDb {
 
     pub(crate) fn clear_move_entries(&mut self) -> Result<Vec<String>> {
         self.durable(|db| {
-            let tx = db.write_tx()?;
+            let (tx, owner_ref) = db.write_tx_owner()?;
             let mut cleared = Vec::new();
             let n: i64 = tx.query_row("SELECT count(*) FROM team_shares", [], |r| r.get(0))?;
             if n > 0 {
@@ -2528,13 +2918,19 @@ impl TeamSharingDb {
                     )?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?;
+                let bound = if owner_ref.is_none() {
+                    read_meta(&tx, META_DIRECTORY_OWNER)?
+                } else {
+                    None
+                };
+                let eff_owner = owner_ref.or_else(|| bound.as_deref().map(Some));
                 let (v, at) = (bump_version(&tx)?, now_ms());
                 let sql = "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) SELECT target_kind,target_id,?1,?2 FROM team_shares";
                 tx.execute(sql, params![v, at])?;
-                for (tk, tid) in non_peers {
-                    Self::mark_dir_pending_tx(&tx, (&tk, &tid), "revoke", None, v, None)?;
-                }
                 tx.execute("DELETE FROM team_shares", [])?;
+                for (tk, tid) in non_peers {
+                    Self::mark_dir_pending_tx(&tx, (&tk, &tid), "revoke", None, v, None, eff_owner)?;
+                }
                 cleared.push(format!("{n} active team share(s)"));
             }
             for (sql, label) in [

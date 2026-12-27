@@ -5,7 +5,7 @@ import { flushDrafts } from './composerDrafts';
 import { useEscape } from './hooks';
 import { saveBeforeExit } from './quit';
 import { useRestartSequence } from './restartSequence';
-import { useBackgroundFailure } from './updateFailure';
+import { backgroundFailure, useBackgroundFailure } from './updateFailure';
 import {
   activeUpdateChannel,
   failureTitles,
@@ -41,10 +41,10 @@ export function useUpdates() {
   const [checkRequested, setCheckRequested] = useState(false);
   /** Whether the host's last status had a check under way. */
   const checkRunning = useRef(false);
-  /** How many checks the host ran that this window saw end. */
-  const [checksEnded, setChecksEnded] = useState(0);
+  /** How many checks the host ran that this window saw end without a background failure. */
+  const [checksPassed, setChecksPassed] = useState(0);
   /** The background failure the status bar shows, and its dismissal (`updateFailure.ts`). */
-  const failure = useBackgroundFailure(status, checksEnded);
+  const failure = useBackgroundFailure(status, checksPassed);
   // A live restart sequence is the only owner of a restart: nothing else
   // checks, switches channels or installs meanwhile (`restartSequence.ts`).
   const busy = pending || (phase !== 'idle' && phase !== 'ready') || !!restart.sequence;
@@ -144,9 +144,11 @@ export function useUpdates() {
       listen<UpdateStatus>('river-pilot-update', ({ payload }) => {
         generation++;
         // Counted per event, as the host sends them, so a check is seen to
-        // end however React batches the renders.
+        // end, and how, however React batches the renders: a check that
+        // passed and the next one that failed may land in one render.
         const running = hostRunning(payload);
-        if (checkRunning.current && !running) setChecksEnded((ended) => ended + 1);
+        if (checkRunning.current && !running && !backgroundFailure(payload))
+          setChecksPassed((passed) => passed + 1);
         checkRunning.current = running;
         setStatus(payload);
       }),
@@ -226,7 +228,6 @@ export function useUpdates() {
 
   return {
     status,
-    checksEnded,
     failure,
     open,
     setOpen,

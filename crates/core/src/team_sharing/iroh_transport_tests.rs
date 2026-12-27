@@ -36,8 +36,10 @@ const WAIT: Duration = Duration::from_secs(10);
 
 fn create_thread(core: &crate::app::Core, title: &str) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
+    let ws_dir = core.state.root.join("worktrees").join(&id);
+    std::fs::create_dir_all(&ws_dir)?;
     let ws = crate::model::Workspace {
-        cwd: core.state.root.to_string_lossy().into_owned(),
+        cwd: ws_dir.to_string_lossy().into_owned(),
         repository: None,
         branch: None,
         head: None,
@@ -2825,7 +2827,7 @@ async fn directory_snapshot_core_reconciliation_and_version_domains() -> Result<
         &[],
     )
     .await?;
-    super::on_thread_blocked(dir.path(), &t_blk)?;
+    super::on_thread_blocked(&core, &t_blk)?;
     let _ = super::apply_directory_reconciliation(
         &core,
         18,
@@ -3120,7 +3122,7 @@ async fn directory_snapshot_core_reconciliation_and_version_domains() -> Result<
             db.set_applied_version(100)?;
             s
         };
-        let grants = super::ExternalTeamAuthContext
+        let grants = super::ExternalTeamAuthContext::default()
             .list_grants_for_caller(&core2, &oss_caller)?
             .expect("OSS list_grants succeeds");
         assert!(grants.share_set_version < 100);
@@ -12654,42 +12656,32 @@ async fn hosted_outbox_reply_rechecks_owner_session_and_freshness_mid_flush() ->
         company_domain: Some("acme.example".into()),
         verified_org: true,
     };
+    let outbox_msg = super::iroh_transport::OutboxPayload {
+        local_id: String::new(),
+        ext_id: String::new(),
+        share_id: "srv-out-5".into(),
+        thread_id: tid.clone(),
+        caller: caller.clone(),
+        payload: serde_json::Value::Null,
+    };
     // 1. Matching owner & fresh policy -> authorized (`Ok(true)`).
     assert!(
-        super::iroh_transport::reply_still_authorized_async(
-            &core,
-            &peer_ep,
-            &caller,
-            "srv-out-5",
-            &tid,
-        )
-        .await?
+        super::iroh_transport::reply_still_authorized_async(&core, &peer_ep, &outbox_msg, None)
+            .await?
     );
     // 2. Mid-flush switch to Account B -> fails closed with transient Err!
     *owner.lock() = Some("sub-b".into());
     assert!(
-        super::iroh_transport::reply_still_authorized_async(
-            &core,
-            &peer_ep,
-            &caller,
-            "srv-out-5",
-            &tid,
-        )
-        .await
-        .is_err()
+        super::iroh_transport::reply_still_authorized_async(&core, &peer_ep, &outbox_msg, None)
+            .await
+            .is_err()
     );
     // 3. Session revoked / signed out (`Some(None)`) -> fails closed with transient Err!
     *owner.lock() = None;
     assert!(
-        super::iroh_transport::reply_still_authorized_async(
-            &core,
-            &peer_ep,
-            &caller,
-            "srv-out-5",
-            &tid,
-        )
-        .await
-        .is_err()
+        super::iroh_transport::reply_still_authorized_async(&core, &peer_ep, &outbox_msg, None)
+            .await
+            .is_err()
     );
     // 4. Owner restored, but cached policy expired (> HOSTED_POLICY_FRESHNESS_MS) -> transient Err!
     *owner.lock() = Some("sub-a".into());
@@ -12699,15 +12691,9 @@ async fn hosted_outbox_reply_rechecks_owner_session_and_freshness_mid_flush() ->
          ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
     ))?;
     assert!(
-        super::iroh_transport::reply_still_authorized_async(
-            &core,
-            &peer_ep,
-            &caller,
-            "srv-out-5",
-            &tid,
-        )
-        .await
-        .is_err()
+        super::iroh_transport::reply_still_authorized_async(&core, &peer_ep, &outbox_msg, None)
+            .await
+            .is_err()
     );
     // Zero-oracle while stale: unadmitted caller gets `PeerNotAdmitted`, NOT `SharingOff`!
     let outsider = super::ExternalCallerIdentity::hosted_staff(
@@ -12758,7 +12744,7 @@ async fn hosted_outbox_reply_rechecks_owner_session_and_freshness_mid_flush() ->
             "acme.example",
             Some("acme.example"),
         );
-        let grants = super::ExternalTeamAuthContext
+        let grants = super::ExternalTeamAuthContext::default()
             .list_grants_for_caller(&core, &staff_bob)?
             .unwrap();
         assert!(
@@ -13104,7 +13090,8 @@ async fn periodic_reconcile_fake_clock_refresh_revocation_fair_flush_backoff_and
     //    - Tick B rotates past t-fair-00..07 to t-fair-08 & t-fair-09, acks both, and runs
     //      trailing sync_now despite partial errors!
     {
-        let mut db = TeamSharingDb::open(tmp.path(), &core.state.host)?;
+        let mut db = TeamSharingDb::open(tmp.path(), &core.state.host)?
+            .with_hosted_owner(Some(Some("sub-a".into())));
         let mut fail = state.fail_targets.lock();
         for i in 0..10 {
             let stid = format!("t-fair-{i:02}");
@@ -14228,5 +14215,2200 @@ async fn hosted_history_delete_marker_honored_on_start_blocks_daeeaeb268d_rollba
     }
     assert!(!crate::local_history::requested(tmp_oss.path()));
     assert_eq!(threads_uv(tmp_oss.path())?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_host_members_preserves_route_hosts_and_failover() -> Result<()> {
+    let dir_h1 = tempfile::tempdir()?;
+    let dir_h2 = tempfile::tempdir()?;
+    let dir_bob = tempfile::tempdir()?;
+    let core_h1 = core_at(dir_h1.path())?;
+    let core_h2 = core_at(dir_h2.path())?;
+    let core_bob = core_at(dir_bob.path())?;
+    for c in [&core_h1, &core_h2, &core_bob] {
+        c.state.config.lock().team_sharing.hosted_directory_enabled = true;
+    }
+
+    let (enc, kid, jwks) = test_ed25519_jwks_and_signer();
+    let roots = vec![
+        dir_h1.path().to_path_buf(),
+        dir_h2.path().to_path_buf(),
+        dir_bob.path().to_path_buf(),
+    ];
+
+    struct MultiHost1bDir {
+        roots: Vec<std::path::PathBuf>,
+        enc: Arc<jsonwebtoken::EncodingKey>,
+        kid: String,
+        jwks: serde_json::Value,
+        hosts: parking_lot::Mutex<Vec<super::DirectoryHost>>,
+        shares: parking_lot::Mutex<Vec<super::DirectoryShare>>,
+    }
+    impl super::TeamDirectory for MultiHost1bDir {
+        fn id(&self) -> &'static str {
+            "mock-multihost-1b"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            self.roots.contains(&core.state.root)
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            let out = self.shares.lock().clone();
+            Box::pin(async move { Ok(out) })
+        }
+        fn resolve_owner_hosts<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: &'a str,
+            host_filter: Option<&'a str>,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryHost>>> {
+            let out: Vec<_> = self
+                .hosts
+                .lock()
+                .iter()
+                .filter(|h| host_filter.is_none_or(|f| h.host_id == f))
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(out) })
+        }
+        fn mint_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            ep: super::EndpointId,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<String>>> {
+            let tok = sign_test_attest(
+                &self.enc,
+                &self.kid,
+                "river-pilot-team-attest+jwt",
+                "https://directory.example/team",
+                "river-pilot-team-v1",
+                "bob@example.com",
+                "example.com",
+                &ep.to_string(),
+                chrono::Utc::now().timestamp() + 600,
+                None,
+            );
+            Box::pin(async move { Ok(Some(tok)) })
+        }
+        fn verify_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            remote: super::EndpointId,
+            token: &'a str,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<super::VerifiedAttestation>>>
+        {
+            let res = super::verify_team_attest_jwt(
+                token,
+                &self.jwks,
+                &["https://directory.example/team"],
+                &remote.to_string(),
+                Some("example.com"),
+                chrono::Utc::now().timestamp(),
+            )
+            .ok();
+            Box::pin(async move { Ok(res) })
+        }
+    }
+    struct MultiHost1bMod(Arc<MultiHost1bDir>);
+    impl crate::modules::ExtensionModule for MultiHost1bMod {
+        fn id(&self) -> &'static str {
+            "mock-multihost-1b-mod"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let mdir = Arc::new(MultiHost1bDir {
+        roots,
+        enc: Arc::new(enc),
+        kid,
+        jwks,
+        hosts: parking_lot::Mutex::new(Vec::new()),
+        shares: parking_lot::Mutex::new(Vec::new()),
+    });
+    let _ = crate::modules::register(Arc::new(MultiHost1bMod(mdir.clone())));
+
+    let key_h1 = crate::iroh_key::load_or_create(dir_h1.path(), &core_h1.state.host)?;
+    let key_h2 = crate::iroh_key::load_or_create(dir_h2.path(), &core_h2.state.host)?;
+    let key_bob = crate::iroh_key::load_or_create(dir_bob.path(), &core_bob.state.host)?;
+    let ep_h1 = Endpoint::bind(
+        loopback_options(SecretKey::from_bytes(key_h1.bytes()))
+            .protocol(TeamProtocol::for_core(&core_h1)),
+    )
+    .await?;
+    let ep_h2 = Endpoint::bind(
+        loopback_options(SecretKey::from_bytes(key_h2.bytes()))
+            .protocol(TeamProtocol::for_core(&core_h2)),
+    )
+    .await?;
+    let ep_bob = Endpoint::bind(
+        loopback_options(SecretKey::from_bytes(key_bob.bytes()))
+            .protocol(TeamProtocol::for_core(&core_bob)),
+    )
+    .await?;
+
+    let create_thread_with_id =
+        |core: &crate::app::Core, id: &str, title: &str, last_used: &str| -> Result<()> {
+            let ws_dir = core.state.root.join("worktrees").join(id);
+            std::fs::create_dir_all(&ws_dir)?;
+            let ws = crate::model::Workspace {
+                cwd: ws_dir.to_string_lossy().into_owned(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                remote: None,
+                observed_at: "2026-12-26T00:00:00Z".into(),
+            };
+            let mut st = core.state.store.lock();
+            let mut th = st.create(id, title, ws)?;
+            th.last_used_at = last_used.into();
+            th.queue_paused = true;
+            st.save_thread(&th)?;
+            Ok(())
+        };
+
+    // Multi-host thread share: identical thread ID on both h1 & h2!
+    let t_shared = uuid::Uuid::new_v4().to_string();
+    create_thread_with_id(
+        &core_h1,
+        &t_shared,
+        "Shared Root Thread H1",
+        "2026-12-26T01:00:00Z",
+    )?;
+    create_thread_with_id(
+        &core_h2,
+        &t_shared,
+        "Shared Root Thread H2",
+        "2026-12-26T02:00:00Z",
+    )?;
+
+    // Multi-host warp share: identical warp ID on both h1 & h2, with `t_warp_both` on BOTH hosts,
+    // `t_warp_h1_only` only on h1, and `t_warp_h2_only` only on h2!
+    let shared_warp = core_h1
+        .state
+        .store
+        .lock()
+        .create_warp("Multi-Host 1B Warp")?;
+    let shared_wid = shared_warp.id.clone();
+    core_h2.state.store.lock().save_warp(&shared_warp)?;
+    let t_warp_both = uuid::Uuid::new_v4().to_string();
+    let t_warp_h1_only = uuid::Uuid::new_v4().to_string();
+    let t_warp_h2_only = uuid::Uuid::new_v4().to_string();
+    create_thread_with_id(
+        &core_h1,
+        &t_warp_both,
+        "Warp Both Older H1",
+        "2026-12-26T01:00:00Z",
+    )?;
+    create_thread_with_id(
+        &core_h2,
+        &t_warp_both,
+        "Warp Both Fresher H2",
+        "2026-12-26T03:00:00Z",
+    )?;
+    create_thread_with_id(
+        &core_h1,
+        &t_warp_h1_only,
+        "Warp H1 Only",
+        "2026-12-26T01:00:00Z",
+    )?;
+    create_thread_with_id(
+        &core_h2,
+        &t_warp_h2_only,
+        "Warp H2 Only",
+        "2026-12-26T01:00:00Z",
+    )?;
+    for (c, tid) in [
+        (&core_h1, &t_warp_both),
+        (&core_h2, &t_warp_both),
+        (&core_h1, &t_warp_h1_only),
+        (&core_h2, &t_warp_h2_only),
+    ] {
+        let st = c.state.store.lock();
+        let mut th = st.thread(tid)?;
+        th.warp = Some(shared_wid.clone());
+        st.save_thread(&th)?;
+    }
+
+    let host_pair = vec![core_h1.state.host.clone(), core_h2.state.host.clone()];
+    let expected_pair = super::encode_route_hosts(&host_pair);
+    let share_thread_id = "mh-1b-thread-share".to_owned();
+    let share_warp_id = "mh-1b-warp-share".to_owned();
+
+    for (c, root) in [(&core_h1, dir_h1.path()), (&core_h2, dir_h2.path())] {
+        let mut db = TeamSharingDb::open(root, &c.state.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: Some(share_thread_id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_shared.clone(),
+            host_ids: host_pair.clone(),
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.upsert_share(UpsertShareInput {
+            id: Some(share_warp_id.clone()),
+            target_kind: ShareTargetKind::Warp,
+            target_id: shared_wid.clone(),
+            host_ids: host_pair.clone(),
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.set_applied_version(2)?;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let host_h1 = super::DirectoryHost {
+        host_id: core_h1.state.host.clone(),
+        host_name: "host-1".into(),
+        endpoint_id: ep_h1.id().to_string(),
+        relays: vec![],
+        addrs: vec![ep_addr_str(&ep_h1)],
+        applied_version: 2,
+        last_seen_at_ms: now_ms,
+    };
+    let host_h2 = super::DirectoryHost {
+        host_id: core_h2.state.host.clone(),
+        host_name: "host-2".into(),
+        endpoint_id: ep_h2.id().to_string(),
+        relays: vec![],
+        addrs: vec![ep_addr_str(&ep_h2)],
+        applied_version: 2,
+        last_seen_at_ms: now_ms,
+    };
+    *mdir.hosts.lock() = vec![host_h1.clone(), host_h2.clone()];
+    *mdir.shares.lock() = vec![
+        super::DirectoryShare {
+            share_id: share_thread_id.clone(),
+            owner_id: "owner-1b".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_shared.clone(),
+            title: "Shared Root Thread".into(),
+            summary: None,
+            audience_kind: Some(AudienceKind::Org),
+            host_ids: host_pair.clone(),
+            permission: SharePermission::Write,
+            version: 1,
+        },
+        super::DirectoryShare {
+            share_id: share_warp_id.clone(),
+            owner_id: "owner-1b".into(),
+            target_kind: ShareTargetKind::Warp,
+            target_id: shared_wid.clone(),
+            title: "Multi-Host 1B Warp".into(),
+            summary: None,
+            audience_kind: Some(AudienceKind::Org),
+            host_ids: host_pair.clone(),
+            permission: SharePermission::Write,
+            version: 2,
+        },
+    ];
+
+    let d_bob = ep_bob.dialer();
+    let tr_bob = test_daemon_transport(&core_bob, Arc::new(move || Some(d_bob.clone())));
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (dir_bob.path().to_path_buf(), core_bob.state.host.clone()),
+        tr_bob.clone(),
+    );
+    set_external_transport(Some(core_bob.state.host.clone()), Some(tr_bob.clone()));
+
+    let bob_caller = create_thread(&core_bob, "Bob 1B caller")?;
+
+    // 1. Seed routes via `team_share(op="list")`, then run `team_share(op="members")` on BOTH
+    //    the multi-host thread share and the multi-host warp share.
+    let _ = super::tool::execute_tool(&core_bob, &bob_caller, json!({"op": "list"})).await?;
+    let thread_members = super::tool::execute_tool(
+        &core_bob,
+        &bob_caller,
+        json!({"op": "members", "id": share_thread_id}),
+    )
+    .await?;
+    assert_eq!(thread_members["truncated"], false);
+    let warp_members = super::tool::execute_tool(
+        &core_bob,
+        &bob_caller,
+        json!({"op": "members", "id": share_warp_id}),
+    )
+    .await?;
+    assert_eq!(warp_members["truncated"], false);
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir_bob.path())?.unwrap();
+        let r_shared = db.active_remote_routes("thread", &t_shared, now_ms)?;
+        assert_eq!(
+            r_shared.first().expect("shared thread route").host_id,
+            expected_pair,
+            "multi-host thread share op=members must preserve both hosts in rank order"
+        );
+        let r_wboth = db.active_remote_routes("thread", &t_warp_both, now_ms)?;
+        assert_eq!(
+            r_wboth.first().expect("warp both route").host_id,
+            expected_pair,
+            "multi-host warp member on both hosts must preserve both hosts in rank order"
+        );
+        let r_wh1 = db.active_remote_routes("thread", &t_warp_h1_only, now_ms)?;
+        assert_eq!(
+            r_wh1.first().expect("warp h1 route").host_id,
+            core_h1.state.host
+        );
+        let r_wh2 = db.active_remote_routes("thread", &t_warp_h2_only, now_ms)?;
+        assert_eq!(
+            r_wh2.first().expect("warp h2 route").host_id,
+            core_h2.state.host
+        );
+    }
+    assert!(
+        warp_members["framedMembers"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Warp Both Fresher H2"),
+        "duplicate warp member across hosts must pick freshest metadata: {warp_members}"
+    );
+
+    // 2. Subsequent `op="list"` MUST keep multi-host JSON-array member routes intact!
+    let _ = super::tool::execute_tool(&core_bob, &bob_caller, json!({"op": "list"})).await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir_bob.path())?.unwrap();
+        let r_wboth = db.active_remote_routes("thread", &t_warp_both, now_ms)?;
+        assert_eq!(
+            r_wboth.first().expect("warp both survives op=list").host_id,
+            expected_pair,
+            "subsequent op=list must not delete multi-host member route"
+        );
+    }
+
+    // 3. Partial-offline `op="members"` on BOTH multi-host thread share and multi-host warp share
+    //    (only h1 online, h2 absent): MUST preserve full `[h1, h2]` on `root_thread_id` AND on
+    //    previously discovered multi-host warp members!
+    *mdir.hosts.lock() = vec![host_h1.clone()];
+    let partial_members = super::tool::execute_tool(
+        &core_bob,
+        &bob_caller,
+        json!({"op": "members", "id": share_thread_id}),
+    )
+    .await?;
+    assert_eq!(partial_members["truncated"], true);
+    let partial_warp_members = super::tool::execute_tool(
+        &core_bob,
+        &bob_caller,
+        json!({"op": "members", "id": share_warp_id}),
+    )
+    .await?;
+    assert_eq!(partial_warp_members["truncated"], true);
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir_bob.path())?.unwrap();
+        let r_shared = db.active_remote_routes("thread", &t_shared, now_ms)?;
+        assert_eq!(
+            r_shared
+                .first()
+                .expect("root thread survives partial members")
+                .host_id,
+            expected_pair,
+            "partial op=members must never downgrade multi-host root_thread_id to a single host"
+        );
+        let r_wboth = db.active_remote_routes("thread", &t_warp_both, now_ms)?;
+        assert_eq!(
+            r_wboth
+                .first()
+                .expect("warp both survives partial members")
+                .host_id,
+            expected_pair,
+            "partial op=members must preserve cached multi-host route for warp member"
+        );
+    }
+    *mdir.hosts.lock() = vec![host_h1, host_h2];
+
+    // 4. Kill host-1 (`ep_h1`) and verify failover succeeds cleanly on host-2 using the EXACT
+    //    routes stored in `remote_routes` after `op="members"`!
+    ep_h1
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "killed"))
+        .await;
+    let (route_shared, route_wboth) = {
+        let db = TeamSharingDb::open_if_exists_read_only(dir_bob.path())?.unwrap();
+        (
+            db.active_remote_routes("thread", &t_shared, now_ms)?
+                .into_iter()
+                .next()
+                .expect("cached shared thread route"),
+            db.active_remote_routes("thread", &t_warp_both, now_ms)?
+                .into_iter()
+                .next()
+                .expect("cached warp both route"),
+        )
+    };
+    let read_shared = super::ExternalTeamTransport::read_thread(
+        &*tr_bob,
+        &route_shared,
+        ThreadView::Records,
+        None,
+    )
+    .await?;
+    assert!(matches!(
+        read_shared,
+        super::ExternalReadThreadResponse::Records(_)
+    ));
+    let read_wboth = super::ExternalTeamTransport::read_thread(
+        &*tr_bob,
+        &route_wboth,
+        ThreadView::Records,
+        None,
+    )
+    .await?;
+    assert!(matches!(
+        read_wboth,
+        super::ExternalReadThreadResponse::Records(_)
+    ));
+    let send_shared = super::ExternalTeamTransport::warp_send(
+        &*tr_bob,
+        &route_shared,
+        &bob_caller,
+        "req-1b-failover-thread",
+        super::ExternalContextKind::Request,
+        "Failover thread share after h1 killed",
+    )
+    .await?;
+    assert_eq!(send_shared["requestId"], "req-1b-failover-thread");
+    let send_wboth = super::ExternalTeamTransport::warp_send(
+        &*tr_bob,
+        &route_wboth,
+        &bob_caller,
+        "req-1b-failover-warp",
+        super::ExternalContextKind::Request,
+        "Failover warp share after h1 killed",
+    )
+    .await?;
+    assert_eq!(send_wboth["requestId"], "req-1b-failover-warp");
+    {
+        let mut db = TeamSharingDb::open(dir_bob.path(), &core_bob.state.host)?;
+        db.delete_request_route("req-1b-failover-thread")?;
+        db.delete_request_route("req-1b-failover-warp")?;
+    }
+    super::sync_active_shares_fence_at(dir_bob.path())?;
+
+    // 5. Narrowing host_ids from `[h1, h2]` to `[h2]` prunes `h1` from `t_warp_both` (yielding `h2`,
+    //    NOT deleting `t_warp_both`) while deleting `t_warp_h1_only`.
+    mdir.shares.lock()[1].host_ids = vec![core_h2.state.host.clone()];
+    mdir.shares.lock()[1].version = 3;
+    let _ = super::tool::execute_tool(&core_bob, &bob_caller, json!({"op": "list"})).await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir_bob.path())?.unwrap();
+        let r_wboth = db.active_remote_routes("thread", &t_warp_both, now_ms)?;
+        assert_eq!(
+            r_wboth.first().expect("narrowed warp both route").host_id,
+            core_h2.state.host,
+            "narrowing [h1,h2] -> [h2] must narrow multi-host route to h2 instead of deleting it"
+        );
+        assert!(
+            db.active_remote_routes("thread", &t_warp_h1_only, now_ms)?
+                .is_empty(),
+            "removed host h1-only route must be pruned"
+        );
+    }
+
+    ep_h2
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    ep_bob
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_attestation_expired_retries_once_without_looping() -> Result<()> {
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    let core_a = core_at(dir_a.path())?;
+    let core_b = core_at(dir_b.path())?;
+    for c in [&core_a, &core_b] {
+        c.state.config.lock().team_sharing.hosted_directory_enabled = true;
+    }
+
+    let (enc, kid, jwks) = test_ed25519_jwks_and_signer();
+    let roots = vec![dir_a.path().to_path_buf(), dir_b.path().to_path_buf()];
+
+    struct AttestRetryDir {
+        roots: Vec<std::path::PathBuf>,
+        enc: Arc<jsonwebtoken::EncodingKey>,
+        kid: String,
+        jwks: serde_json::Value,
+        hosts: parking_lot::Mutex<Vec<super::DirectoryHost>>,
+        exp_offsets: parking_lot::Mutex<std::collections::VecDeque<i64>>,
+        cached_attest: parking_lot::Mutex<Option<String>>,
+        last_exp: std::sync::atomic::AtomicI64,
+        mint_calls: std::sync::atomic::AtomicUsize,
+        coordinator_mints: std::sync::atomic::AtomicUsize,
+        invalidate_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl super::TeamDirectory for AttestRetryDir {
+        fn id(&self) -> &'static str {
+            "mock-attest-retry-1b"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            self.roots.contains(&core.state.root)
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn resolve_owner_hosts<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryHost>>> {
+            let out = self.hosts.lock().clone();
+            Box::pin(async move { Ok(out) })
+        }
+        fn mint_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            ep: super::EndpointId,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<String>>> {
+            self.mint_calls.fetch_add(1, Ordering::SeqCst);
+            let mut cache = self.cached_attest.lock();
+            if let Some(tok) = cache.clone() {
+                return Box::pin(async move { Ok(Some(tok)) });
+            }
+            self.coordinator_mints.fetch_add(1, Ordering::SeqCst);
+            let offset = self.exp_offsets.lock().pop_front().unwrap_or(600);
+            let exp = chrono::Utc::now().timestamp() + offset;
+            self.last_exp.store(exp, Ordering::SeqCst);
+            let tok = sign_test_attest(
+                &self.enc,
+                &self.kid,
+                "river-pilot-team-attest+jwt",
+                "https://directory.example/team",
+                "river-pilot-team-v1",
+                "bob@example.com",
+                "example.com",
+                &ep.to_string(),
+                exp,
+                None,
+            );
+            *cache = Some(tok.clone());
+            Box::pin(async move { Ok(Some(tok)) })
+        }
+        fn invalidate_attestation(&self, _: &crate::app::Core, _: super::EndpointId) {
+            self.invalidate_calls.fetch_add(1, Ordering::SeqCst);
+            *self.cached_attest.lock() = None;
+        }
+        fn verify_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            remote: super::EndpointId,
+            token: &'a str,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<super::VerifiedAttestation>>>
+        {
+            let res = match super::verify_team_attest_jwt(
+                token,
+                &self.jwks,
+                &["https://directory.example/team"],
+                &remote.to_string(),
+                Some("example.com"),
+                chrono::Utc::now().timestamp(),
+            ) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if e.chain().any(|c| c.is::<super::TeamAttestationExpired>()) => Err(e),
+                Err(_) => Ok(None),
+            };
+            Box::pin(async move { res })
+        }
+    }
+    struct AttestRetryMod(Arc<AttestRetryDir>);
+    impl crate::modules::ExtensionModule for AttestRetryMod {
+        fn id(&self) -> &'static str {
+            "mock-attest-retry-1b-mod"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let rdir = Arc::new(AttestRetryDir {
+        roots,
+        enc: Arc::new(enc),
+        kid,
+        jwks,
+        hosts: parking_lot::Mutex::new(Vec::new()),
+        exp_offsets: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+        cached_attest: parking_lot::Mutex::new(None),
+        last_exp: std::sync::atomic::AtomicI64::new(0),
+        mint_calls: std::sync::atomic::AtomicUsize::new(0),
+        coordinator_mints: std::sync::atomic::AtomicUsize::new(0),
+        invalidate_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let _ = crate::modules::register(Arc::new(AttestRetryMod(rdir.clone())));
+
+    let key_a = crate::iroh_key::load_or_create(dir_a.path(), &core_a.state.host)?;
+    let key_b = crate::iroh_key::load_or_create(dir_b.path(), &core_b.state.host)?;
+    let ep_a = Endpoint::bind(
+        loopback_options(SecretKey::from_bytes(key_a.bytes()))
+            .protocol(TeamProtocol::for_core(&core_a)),
+    )
+    .await?;
+    let ep_b = Endpoint::bind(
+        loopback_options(SecretKey::from_bytes(key_b.bytes()))
+            .protocol(TeamProtocol::for_core(&core_b)),
+    )
+    .await?;
+
+    let t_a = create_thread(&core_a, "Alice Attest Retry Thread")?;
+    {
+        let st = core_a.state.store.lock();
+        let mut th = st.thread(&t_a)?;
+        th.queue_paused = true;
+        st.save_thread(&th)?;
+    }
+    let share_id = "attest-retry-share-1".to_owned();
+    {
+        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: Some(share_id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_a.clone(),
+            host_ids: vec![core_a.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.set_applied_version(1)?;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    *rdir.hosts.lock() = vec![super::DirectoryHost {
+        host_id: core_a.state.host.clone(),
+        host_name: "alice-host".into(),
+        endpoint_id: ep_a.id().to_string(),
+        relays: vec![],
+        addrs: vec![ep_addr_str(&ep_a)],
+        applied_version: 1,
+        last_seen_at_ms: now_ms,
+    }];
+
+    let d_b = ep_b.dialer();
+    let tr_b = test_daemon_transport(&core_b, Arc::new(move || Some(d_b.clone())));
+    let route = RemoteRoute {
+        namespace: "dir:mock-attest-retry-1b".into(),
+        root_share_id: share_id.clone(),
+        version: 1,
+        object_kind: "thread".into(),
+        object_id: t_a.clone(),
+        owner_id: "alice@example.com".into(),
+        host_id: core_a.state.host.clone(),
+        expires_at_ms: now_ms + 600_000,
+    };
+
+    let reset_attest = |offsets: &[i64]| {
+        tr_b.clear();
+        rdir.mint_calls.store(0, Ordering::SeqCst);
+        rdir.invalidate_calls.store(0, Ordering::SeqCst);
+        *rdir.cached_attest.lock() = None;
+        *rdir.exp_offsets.lock() = offsets.iter().copied().collect();
+    };
+
+    // (1) ReadThread: peer rejects attempt 1 with `attestation_expired`, transport invalidates
+    //     cached attestation, re-mints ONCE, and succeeds on attempt 2!
+    reset_attest(&[-30, 600]);
+    let ok = super::ExternalTeamTransport::read_thread(&*tr_b, &route, ThreadView::Records, None)
+        .await?;
+    assert!(matches!(ok, super::ExternalReadThreadResponse::Records(_)));
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rdir.mint_calls.load(Ordering::SeqCst),
+        2,
+        "read_thread must re-mint exactly once on peer attestation_expired"
+    );
+
+    // (2) ReadThread permanent expiry: fails after exactly 1 invalidation + 2 mint attempts (NO loop!).
+    reset_attest(&[-30, -30, 600]);
+    assert!(
+        super::ExternalTeamTransport::read_thread(&*tr_b, &route, ThreadView::Records, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rdir.mint_calls.load(Ordering::SeqCst),
+        2,
+        "permanent peer attestation_expired must fail after exactly 2 attempts (no loop)"
+    );
+
+    // (3) WarpSend: peer rejects Hello with `attestation_expired` once -> invalidates, re-mints ONCE, succeeds!
+    let bob_caller = create_thread(&core_b, "Bob Attest Caller")?;
+    reset_attest(&[-30, 600]);
+    let sent = super::ExternalTeamTransport::warp_send(
+        &*tr_b,
+        &route,
+        &bob_caller,
+        "req-attest-retry-1",
+        super::ExternalContextKind::Request,
+        "Retry once after attestation_expired",
+    )
+    .await?;
+    assert_eq!(sent["requestId"], "req-attest-retry-1");
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .delete_request_route("req-attest-retry-1")?;
+    super::sync_active_shares_fence_at(dir_b.path())?;
+
+    // (4) WarpSend permanent expiry: fails after exactly 1 invalidation + 2 attempts and leaves zero pending route!
+    reset_attest(&[-30, -30, 600]);
+    assert!(
+        super::ExternalTeamTransport::warp_send(
+            &*tr_b,
+            &route,
+            &bob_caller,
+            "req-attest-retry-perm",
+            super::ExternalContextKind::Request,
+            "Permanent expiry must not loop",
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir_b.path())?
+            .unwrap()
+            .has_pending_hosted_request_routes(now_ms)?
+    );
+
+    // (5) WarpSend on an already-pooled connection whose attestation expires before `on_rpc`:
+    //     warm connection with a 3s token, wait deterministically past its exact `exp`, then send
+    //     WarpSend -> peer returns `on_rpc` `attestation_expired`, transport cleans up route,
+    //     invalidates + re-mints ONCE, reconnects, and succeeds!
+    reset_attest(&[3, 600]);
+    let _ = super::ExternalTeamTransport::read_thread(&*tr_b, &route, ThreadView::Records, None)
+        .await?;
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 1);
+    let wait_exp = rdir.last_exp.load(Ordering::SeqCst);
+    while chrono::Utc::now().timestamp() <= wait_exp {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rdir.mint_calls.store(0, Ordering::SeqCst);
+    rdir.invalidate_calls.store(0, Ordering::SeqCst);
+    let sent_pooled = super::ExternalTeamTransport::warp_send(
+        &*tr_b,
+        &route,
+        &bob_caller,
+        "req-attest-retry-pooled",
+        super::ExternalContextKind::Request,
+        "Retry once after pooled on_rpc attestation_expired",
+    )
+    .await?;
+    assert_eq!(sent_pooled["requestId"], "req-attest-retry-pooled");
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .delete_request_route("req-attest-retry-pooled")?;
+    super::sync_active_shares_fence_at(dir_b.path())?;
+
+    // (6) discover_share_members (`ListWarpThreads`): peer rejects with `attestation_expired` once ->
+    //     invalidates + re-mints ONCE and succeeds!
+    let share_root = RemoteRoute {
+        object_kind: "share".into(),
+        object_id: share_id.clone(),
+        ..route.clone()
+    };
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .upsert_remote_routes_batch(&[share_root.clone(), route.clone()])?;
+    reset_attest(&[-30, 600]);
+    let disc = tr_b
+        .discover_share_members(&share_root, tokio::time::Instant::now() + WAIT)
+        .await?;
+    assert_eq!(disc.threads.len(), 1);
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+
+    // (7) discover_share_members permanent expiry: fails after exactly 1 invalidation + 2 attempts!
+    reset_attest(&[-30, -30, 600]);
+    assert!(
+        tr_b.discover_share_members(&share_root, tokio::time::Instant::now() + WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+
+    // (8) discover_share_members expiry + stalled host: responsive host immediately triggers the
+    //     single shared refresh and succeeds BEFORE the stalled host consumes the discovery deadline!
+    struct StalledMembersProto;
+    impl river_pilot_net::Protocol for StalledMembersProto {
+        fn alpn(&self) -> &[u8] {
+            TEAM_ALPN
+        }
+        fn knows(&self, _: &river_pilot_net::iroh::PublicKey) -> bool {
+            false
+        }
+        fn serve(
+            &self,
+            conn: river_pilot_net::Unwelcomed,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            Box::pin(async move {
+                let Ok((mut tx, mut rx)) = conn.accept_stream().await else {
+                    return;
+                };
+                let _: Result<serde_json::Value> = read_frame(&mut rx).await;
+                let Ok(w) = conn.welcome("stalled") else {
+                    return;
+                };
+                let _ = write_frame(
+                    &mut tx,
+                    &TeamResponse::HelloAck {
+                        version: TEAM_WIRE_VERSION,
+                        host_id: "host-stalled-1b".into(),
+                        share_set_version: 1,
+                        supports_reply_delivery: true,
+                    },
+                )
+                .await;
+                if let Ok((_s, mut r)) = w.connection().accept_bi().await {
+                    let _: Result<serde_json::Value> = read_frame(&mut r).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            })
+        }
+    }
+    let ep_stalled = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(Arc::new(StalledMembersProto)),
+    )
+    .await?;
+    let multi_hosts = vec![core_a.state.host.clone(), "host-stalled-1b".into()];
+    rdir.hosts.lock().push(super::DirectoryHost {
+        host_id: "host-stalled-1b".into(),
+        host_name: "stalled".into(),
+        endpoint_id: ep_stalled.id().to_string(),
+        relays: vec![],
+        addrs: vec![ep_addr_str(&ep_stalled)],
+        applied_version: 1,
+        last_seen_at_ms: now_ms,
+    });
+    let share_root_stalled = RemoteRoute {
+        host_id: super::encode_route_hosts(&multi_hosts),
+        ..share_root.clone()
+    };
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .upsert_remote_routes_batch(std::slice::from_ref(&share_root_stalled))?;
+    reset_attest(&[-30, 600]);
+    let disc_stalled = tr_b
+        .discover_share_members(
+            &share_root_stalled,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+    assert_eq!(
+        disc_stalled.threads.len(),
+        1,
+        "responsive host must refresh and return members even when another host stalls past deadline"
+    );
+    assert!(disc_stalled.truncated);
+    assert!(
+        disc_stalled
+            .errors
+            .iter()
+            .any(|e| e.contains("host-stalled-1b")),
+        "stalled host timeout must be reported: {:?}",
+        disc_stalled.errors
+    );
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+    ep_stalled
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+
+    // (9) Bounded attestation refreshes during hosted reply outbox flushing:
+    //     (a) Persistent expiry across 4 queued replies in one flush + an immediate 2nd flush
+    //         invalidates AT MOST ONCE and mints AT MOST TWICE (never once per reply!).
+    //     (b) Recoverable expiry invalidates once on reply 1 and immediately delivers reply 2!
+    let d_a = ep_a.dialer();
+    let tr_a = test_daemon_transport(&core_a, Arc::new(move || Some(d_a.clone())));
+    super::iroh_transport::HOSTED_PEER_TEST_ADDRS.lock().insert(
+        (dir_a.path().to_path_buf(), ep_b.id()),
+        vec![ep_addr_str(&ep_b)],
+    );
+    let req_uuid = |s: &str| {
+        let mut b = [0u8; 16];
+        let n = s.len().min(16);
+        b[..n].copy_from_slice(&s.as_bytes()[..n]);
+        uuid::Uuid::from_bytes(b).to_string()
+    };
+    let enqueue_hosted_replies = |ids: &[&str]| -> Result<()> {
+        let mut db_a = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        let mut db_b = TeamSharingDb::open(dir_b.path(), &core_b.state.host)?;
+        for req_id in ids {
+            db_b.upsert_request_route_durable(&super::RemoteRequestRoute {
+                request_id: (*req_id).to_owned(),
+                peer_id: ep_a.id().to_string(),
+                caller_thread_id: bob_caller.clone(),
+                share_id: share_id.clone(),
+                deadline_ms: now_ms + 600_000,
+                state: "pending_hosted".into(),
+            })?;
+            let local_id = {
+                let mut st_a = core_a.state.store.lock();
+                st_a.enqueue_request(
+                    &t_a,
+                    "outbox reply".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    crate::delegation::Caller::ExternalTeam {
+                        peer_id: ep_b.id().to_string(),
+                        email: Some("bob@example.com".into()),
+                        company_domain: Some("example.com".into()),
+                        verified_org: true,
+                        share_id: share_id.clone(),
+                        request_id: (*req_id).to_owned(),
+                    },
+                    Some(req_uuid(req_id)),
+                )?
+                .0
+                .id
+            };
+            db_a.enqueue_reply(&super::TeamReplyOutboxEntry {
+                request_id: local_id,
+                peer_id: ep_b.id().to_string(),
+                payload_json: json!({
+                    "externalRequestId": req_id,
+                    "shareId": share_id,
+                    "threadId": t_a,
+                    "failed": false,
+                    "text": "outbox reply",
+                    "truncated": false,
+                    "callerEmail": "bob@example.com",
+                    "callerCompanyDomain": "example.com",
+                    "callerVerifiedOrg": true,
+                })
+                .to_string(),
+                attempts: 0,
+                next_retry_ms: 0,
+                deadline_ms: now_ms + 600_000,
+            })?;
+        }
+        Ok(())
+    };
+    enqueue_hosted_replies(&["ob-perm-1", "ob-perm-2", "ob-perm-3", "ob-perm-4"])?;
+    super::clear_outbound_pool(dir_a.path());
+    tr_a.clear();
+    rdir.mint_calls.store(0, Ordering::SeqCst);
+    rdir.coordinator_mints.store(0, Ordering::SeqCst);
+    rdir.invalidate_calls.store(0, Ordering::SeqCst);
+    *rdir.cached_attest.lock() = None;
+    *rdir.exp_offsets.lock() = std::collections::VecDeque::from([-30, -30, -30, -30, 600]);
+    let d1 = flush_reply_outbox_with(&core_a, &tr_a).await?;
+    assert_eq!(d1, 0);
+    assert_eq!(
+        rdir.invalidate_calls.load(Ordering::SeqCst),
+        1,
+        "flush of 4 queued replies under persistent expiry must invalidate at most once"
+    );
+    assert_eq!(
+        rdir.coordinator_mints.load(Ordering::SeqCst),
+        2,
+        "flush of 4 queued replies under persistent expiry must mint at most twice (1 initial + 1 refresh)"
+    );
+    // Immediate 2nd flush inside refresh cooldown must NOT invalidate or issue any new coordinator mint!
+    TeamSharingDb::open(dir_a.path(), &core_a.state.host)?
+        .exec_batch_for_test("UPDATE team_reply_outbox SET next_retry_ms = 0;")?;
+    let d2 = flush_reply_outbox_with(&core_a, &tr_a).await?;
+    assert_eq!(d2, 0);
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rdir.coordinator_mints.load(Ordering::SeqCst),
+        2,
+        "2nd flush inside refresh cooldown must reuse cached attestation with zero new coordinator mints"
+    );
+    TeamSharingDb::open(dir_a.path(), &core_a.state.host)?
+        .exec_batch_for_test("DELETE FROM team_reply_outbox;")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .exec_batch_for_test("DELETE FROM remote_request_routes;")?;
+
+    // Recoverable expiry across 2 queued replies: reply 1 invalidates once, reply 2 mints fresh and delivers!
+    enqueue_hosted_replies(&["ob-rec-1", "ob-rec-2"])?;
+    super::clear_outbound_pool(dir_a.path());
+    tr_a.clear();
+    rdir.mint_calls.store(0, Ordering::SeqCst);
+    rdir.invalidate_calls.store(0, Ordering::SeqCst);
+    *rdir.cached_attest.lock() = None;
+    *rdir.exp_offsets.lock() = std::collections::VecDeque::from([-30, 600]);
+    let d_rec = flush_reply_outbox_with(&core_a, &tr_a).await?;
+    assert_eq!(
+        d_rec, 1,
+        "reply 2 must deliver in the same flush after reply 1 triggers bounded refresh"
+    );
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.mint_calls.load(Ordering::SeqCst), 2);
+    TeamSharingDb::open(dir_a.path(), &core_a.state.host)?
+        .exec_batch_for_test("DELETE FROM team_reply_outbox;")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .exec_batch_for_test("DELETE FROM remote_request_routes;")?;
+
+    // (9c) Mixed healthy + persistently-rejecting peers across successive flushes:
+    //      delivering to healthy peer B MUST NOT clear the 30s refresh cooldown for rejecting peer A!
+    struct AlwaysExpiredProto;
+    impl river_pilot_net::Protocol for AlwaysExpiredProto {
+        fn alpn(&self) -> &[u8] {
+            TEAM_ALPN
+        }
+        fn knows(&self, _: &river_pilot_net::iroh::PublicKey) -> bool {
+            false
+        }
+        fn serve(
+            &self,
+            conn: river_pilot_net::Unwelcomed,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            Box::pin(async move {
+                let Ok((mut tx, mut rx)) = conn.accept_stream().await else {
+                    return;
+                };
+                let _: Result<serde_json::Value> = read_frame(&mut rx).await;
+                let _ = write_frame(
+                    &mut tx,
+                    &TeamResponse::Error {
+                        code: "attestation_expired".into(),
+                        message: "Attestation expired".into(),
+                    },
+                )
+                .await;
+                let _ = timeout(Duration::from_millis(200), tx.stopped()).await;
+                conn.refuse(Close::new(
+                    river_pilot_net::CloseCode::RETRY,
+                    "Attestation expired",
+                ));
+            })
+        }
+    }
+    let ep_reject = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(Arc::new(AlwaysExpiredProto)),
+    )
+    .await?;
+    super::iroh_transport::HOSTED_PEER_TEST_ADDRS.lock().insert(
+        (dir_a.path().to_path_buf(), ep_reject.id()),
+        vec![ep_addr_str(&ep_reject)],
+    );
+    let enqueue_outbox_for_peer = |req_id: &str, peer_ep: super::EndpointId| -> Result<()> {
+        let local_id = core_a
+            .state
+            .store
+            .lock()
+            .enqueue_request(
+                &t_a,
+                "mixed peer outbox reply".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: peer_ep.to_string(),
+                    email: Some("bob@example.com".into()),
+                    company_domain: Some("example.com".into()),
+                    verified_org: true,
+                    share_id: share_id.clone(),
+                    request_id: req_id.to_owned(),
+                },
+                Some(req_uuid(req_id)),
+            )?
+            .0
+            .id;
+        TeamSharingDb::open(dir_a.path(), &core_a.state.host)?.enqueue_reply(
+            &super::TeamReplyOutboxEntry {
+                request_id: local_id,
+                peer_id: peer_ep.to_string(),
+                payload_json: json!({
+                    "externalRequestId": req_id,
+                    "shareId": share_id,
+                    "threadId": t_a,
+                    "failed": false,
+                    "text": "mixed peer outbox reply",
+                    "truncated": false,
+                    "callerEmail": "bob@example.com",
+                    "callerCompanyDomain": "example.com",
+                    "callerVerifiedOrg": true,
+                })
+                .to_string(),
+                attempts: 0,
+                next_retry_ms: 0,
+                deadline_ms: now_ms + 600_000,
+            },
+        )
+    };
+    enqueue_outbox_for_peer("ob-mix-a-rej", ep_reject.id())?;
+    enqueue_hosted_replies(&["ob-mix-b-ok-1"])?;
+    super::clear_outbound_pool(dir_a.path());
+    tr_a.clear();
+    rdir.mint_calls.store(0, Ordering::SeqCst);
+    rdir.coordinator_mints.store(0, Ordering::SeqCst);
+    rdir.invalidate_calls.store(0, Ordering::SeqCst);
+    *rdir.cached_attest.lock() = None;
+    *rdir.exp_offsets.lock() = std::collections::VecDeque::from([600, 600, 600]);
+    let mix1 = flush_reply_outbox_with(&core_a, &tr_a).await?;
+    assert_eq!(mix1, 1, "healthy peer B must deliver in flush 1");
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.coordinator_mints.load(Ordering::SeqCst), 2);
+    // Flush 2 immediately after: rejecting peer A retries + healthy peer B delivers ->
+    // healthy delivery MUST NOT clear the 30s cooldown (ZERO new invalidations or mints!).
+    enqueue_hosted_replies(&["ob-mix-b-ok-2"])?;
+    TeamSharingDb::open(dir_a.path(), &core_a.state.host)?
+        .exec_batch_for_test("UPDATE team_reply_outbox SET next_retry_ms = 0;")?;
+    let mix2 = flush_reply_outbox_with(&core_a, &tr_a).await?;
+    assert_eq!(mix2, 1, "healthy peer B must deliver in flush 2");
+    assert_eq!(
+        rdir.invalidate_calls.load(Ordering::SeqCst),
+        1,
+        "healthy peer delivery must NOT reset refresh cooldown for rejecting peer across flushes"
+    );
+    assert_eq!(
+        rdir.coordinator_mints.load(Ordering::SeqCst),
+        2,
+        "rejecting peer must not trigger another coordinator mint inside cooldown after healthy delivery"
+    );
+    // Flush 3 with healthy delivery running BEFORE rejecting peer A: STILL zero new refreshes!
+    enqueue_hosted_replies(&["ob-mix-0-ok-3"])?;
+    TeamSharingDb::open(dir_a.path(), &core_a.state.host)?
+        .exec_batch_for_test("UPDATE team_reply_outbox SET next_retry_ms = 0;")?;
+    let mix3 = flush_reply_outbox_with(&core_a, &tr_a).await?;
+    assert_eq!(mix3, 1, "healthy peer B must deliver in flush 3");
+    assert_eq!(rdir.invalidate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rdir.coordinator_mints.load(Ordering::SeqCst), 2);
+    ep_reject
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    TeamSharingDb::open(dir_a.path(), &core_a.state.host)?
+        .exec_batch_for_test("DELETE FROM team_reply_outbox;")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?
+        .exec_batch_for_test("DELETE FROM remote_request_routes;")?;
+    super::sync_active_shares_fence_at(dir_b.path())?;
+
+    ep_a.close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    ep_b.close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_reconcile_worker_parks_without_retrying_when_sync_marks_unavailable()
+-> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct StaffOnlySimState {
+        root: std::path::PathBuf,
+        available: AtomicBool,
+        sync_calls: AtomicUsize,
+    }
+    struct StaffOnlySimDir(Arc<StaffOnlySimState>);
+    impl super::TeamDirectory for StaffOnlySimDir {
+        fn id(&self) -> &'static str {
+            "mock-staff-only-park-1b"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.0.root && self.0.available.load(Ordering::SeqCst)
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn sync_now<'a>(
+            &'a self,
+            core: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<super::DirectorySyncStatus>> {
+            let n = self.0.sync_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Simulate 403 staff_only flipping is_available -> false inside sync_now!
+                self.0.available.store(false, Ordering::SeqCst);
+                return Box::pin(async { Err(anyhow::anyhow!("staff_only")) });
+            }
+            let st = self.status(core);
+            Box::pin(async move { Ok(st) })
+        }
+    }
+    struct StaffOnlySimMod(Arc<StaffOnlySimDir>);
+    impl crate::modules::ExtensionModule for StaffOnlySimMod {
+        fn id(&self) -> &'static str {
+            "mock-staff-only-park-1b-mod"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let state = Arc::new(StaffOnlySimState {
+        root: tmp.path().to_path_buf(),
+        available: AtomicBool::new(true),
+        sync_calls: AtomicUsize::new(0),
+    });
+    let _ = crate::modules::register(Arc::new(StaffOnlySimMod(Arc::new(StaffOnlySimDir(
+        state.clone(),
+    )))));
+
+    let mut done_rx = super::subscribe_directory_reconcile_done(tmp.path());
+    let _ = done_rx.borrow_and_update();
+    super::sync_directory_reconcile_worker(&core);
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 1);
+
+    // Advance virtual time well past multiple backoff/reconcile intervals (30 min): ZERO retries!
+    tokio::time::advance(Duration::from_secs(30 * 60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        state.sync_calls.load(Ordering::SeqCst),
+        1,
+        "worker must stop retrying once sync_now marks directory unavailable"
+    );
+
+    // Simulate sign-in epoch switch clearing availability block: worker resumes immediately!
+    let _ = done_rx.borrow_and_update();
+    state.available.store(true, Ordering::SeqCst);
+    super::sync_directory_reconcile_worker(&core);
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 2);
+
+    super::stop_directory_reconcile_workers_for_root(tmp.path());
+    Ok(())
+}
+
+#[test]
+fn replace_share_member_routes_filters_brief_routes_to_allowed_hosts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = TeamSharingDb::open(tmp.path(), "viewer-host")?;
+    let now = 1_700_000_000_000_i64;
+    let ns = "dir:acme";
+    let share_id = "share-brief-prune";
+    let allowed = vec!["host-a".to_owned(), "host-b".to_owned()];
+
+    db.sync_hosted_directory_routes(
+        ns,
+        &[(share_id.to_owned(), 2, allowed.clone())],
+        &[RemoteRoute {
+            namespace: ns.to_owned(),
+            object_kind: "share".to_owned(),
+            object_id: share_id.to_owned(),
+            root_share_id: share_id.to_owned(),
+            owner_id: "owner-1".to_owned(),
+            host_id: super::encode_route_hosts(&allowed),
+            version: 2,
+            expires_at_ms: now + 600_000,
+        }],
+        now,
+    )?;
+
+    db.replace_share_member_routes(&super::ShareMemberRouteSync {
+        namespace: ns,
+        root_share_id: share_id,
+        min_version: 2,
+        allowed_hosts: &allowed,
+        root_thread_id: None,
+        routes: &[
+            RemoteRoute {
+                namespace: ns.to_owned(),
+                object_kind: "brief".to_owned(),
+                object_id: "brief-revoked-only".to_owned(),
+                root_share_id: share_id.to_owned(),
+                owner_id: "owner-1".to_owned(),
+                host_id: "host-revoked".to_owned(),
+                version: 2,
+                expires_at_ms: now + 600_000,
+            },
+            RemoteRoute {
+                namespace: ns.to_owned(),
+                object_kind: "brief".to_owned(),
+                object_id: "brief-mixed".to_owned(),
+                root_share_id: share_id.to_owned(),
+                owner_id: "owner-1".to_owned(),
+                host_id: super::encode_route_hosts(&[
+                    "host-revoked".to_owned(),
+                    "host-b".to_owned(),
+                    "host-a".to_owned(),
+                ]),
+                version: 2,
+                expires_at_ms: now + 600_000,
+            },
+        ],
+    })?;
+
+    assert!(
+        db.active_remote_routes("brief", "brief-revoked-only", now)?
+            .is_empty(),
+        "brief route advertising only a revoked host must be dropped"
+    );
+    let mixed = db.active_remote_routes("brief", "brief-mixed", now)?;
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(
+        super::decode_route_hosts(&mixed[0].host_id),
+        vec!["host-a".to_owned(), "host-b".to_owned()],
+        "brief route hosts must be narrowed to allowed_hosts in rank order"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn provisional_uuid_multihop_rekey_alias_and_tool_revoke_fails_loudly() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    let tid = create_thread(&core, "Multi-hop Alias Thread")?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let (s_local, _) = super::rpcs::upsert_live(
+        &core,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Email,
+                id: "bob@acme.example".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    let u1 = s_local.id.clone();
+
+    {
+        let mut db = TeamSharingDb::open(tmp.path(), &core.state.host)?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &tid)?
+            .expect("pending upsert");
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &tid,
+            p.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-hop-1".into()),
+                version: Some(10),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+    }
+    for (srv_id, ver) in [("srv-hop-1", 10), ("srv-hop-2", 20)] {
+        let _ = super::apply_directory_reconciliation(
+            &core,
+            ver,
+            &[super::DirectorySnapshotShare {
+                id: srv_id.into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: tid.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Emails,
+                emails: vec!["bob@acme.example".into()],
+                permission: SharePermission::Write,
+                writes_paused: false,
+                version: ver,
+                created_at_ms: now,
+                updated_at_ms: now,
+            }],
+            &[],
+        )
+        .await?;
+    }
+
+    {
+        let db = TeamSharingDb::open_if_exists_with_max_schema(
+            tmp.path(),
+            true,
+            super::db::SCHEMA_VERSION,
+        )?
+        .expect("v2 rollback-compatible read-only open must succeed");
+        assert_eq!(db.schema_version()?, super::db::SCHEMA_VERSION);
+        assert_eq!(db.get_share(&u1)?.expect("u1 alias").id, "srv-hop-2");
+        assert_eq!(
+            db.get_share("srv-hop-1")?.expect("hop1 alias").id,
+            "srv-hop-2"
+        );
+    }
+
+    let paused = super::tool::execute_tool(
+        &core,
+        &tid,
+        json!({"op": "pause_writes", "id": u1, "paused": true}),
+    )
+    .await?;
+    assert_eq!(paused["share"]["id"], "srv-hop-2");
+    assert_eq!(paused["share"]["writesPaused"], true);
+
+    let narrowed = super::tool::execute_tool(
+        &core,
+        &tid,
+        json!({"op": "update", "id": u1, "permission": "read"}),
+    )
+    .await?;
+    assert_eq!(narrowed["share"]["id"], "srv-hop-2");
+    assert_eq!(narrowed["share"]["permission"], "read");
+
+    let rev = super::tool::execute_tool(&core, &tid, json!({"op": "revoke", "id": u1})).await?;
+    assert_eq!(rev["revoked"]["targetId"], tid);
+
+    assert!(
+        super::tool::execute_tool(&core, &tid, json!({"op": "revoke", "id": u1}))
+            .await
+            .is_err()
+    );
+    assert!(
+        super::tool::execute_tool(&core, &tid, json!({"op": "revoke", "id": "srv-hop-1"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        super::tool::execute_tool(&core, &tid, json!({"op": "revoke", "id": "no-such-share"}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_change_schema_v2_compat_and_alias_enqueued_turn_cancellation() -> Result<()> {
+    // 1. Pre-change `user_version = 2` DB missing new tables opens cleanly RO and RW, and
+    //    `clear_move_entries` enforces the single owner choke point fail-closed.
+    let tmp_v2 = tempfile::tempdir()?;
+    let core_v2 = core_at(tmp_v2.path())?;
+    let tid_v2 = create_thread(&core_v2, "Pre-change v2 thread")?;
+    {
+        let mut db = TeamSharingDb::open(tmp_v2.path(), &core_v2.state.host)?;
+        db.check_or_bind_directory_owner("sub-alice", true)?;
+        let s = db.upsert_share(super::UpsertShareInput {
+            id: Some("legacy-v2-share".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid_v2.clone(),
+            host_ids: vec![core_v2.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?;
+        assert_eq!(s.id, "legacy-v2-share");
+        let move_err = db
+            .with_hosted_owner(Some(Some("sub-carol".into())))
+            .clear_move_entries()
+            .expect_err("clear_move_entries must fail closed for mismatched hosted owner");
+        assert!(
+            move_err.to_string().contains("different account"),
+            "{move_err:#}"
+        );
+        let raw = rusqlite::Connection::open(tmp_v2.path().join(super::db::DB_FILE))?;
+        raw.execute_batch(
+            "DROP TABLE team_share_id_aliases; DROP TABLE directory_pending_owners;",
+        )?;
+        assert_eq!(
+            raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            super::db::SCHEMA_VERSION
+        );
+    }
+    {
+        let ro = TeamSharingDb::open_if_exists_read_only(tmp_v2.path())?.expect("ro");
+        assert_eq!(
+            ro.get_share("legacy-v2-share")?.expect("share").id,
+            "legacy-v2-share"
+        );
+        assert!(
+            ro.directory_pending_owner(ShareTargetKind::Thread, &tid_v2, 1)?
+                .is_none()
+        );
+        assert_eq!(
+            ro.share_ids_with_aliases("legacy-v2-share")?,
+            vec!["legacy-v2-share".to_owned()]
+        );
+    }
+    {
+        let rw = TeamSharingDb::open_if_exists(tmp_v2.path())?.expect("rw");
+        assert_eq!(
+            rw.get_share("legacy-v2-share")?.expect("share rw").id,
+            "legacy-v2-share"
+        );
+    }
+
+    // 2. External turn enqueued via alias preserves wire `share_id` for `DeliverResult`,
+    //    deduplicates retry under canonical ID, and cancels across all aliases on revoke!
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    let tid = create_thread(&core, "Alias Turn Thread")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let (s_local, _) = super::rpcs::upsert_live(
+        &core,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        },
+        None,
+    )
+    .await?;
+    let u1 = s_local.id.clone();
+    {
+        let mut db = TeamSharingDb::open_if_exists(tmp.path())?.expect("db");
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &tid,
+            1,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-hop-1".into()),
+                version: Some(1),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+    }
+    let snap = |id: &str, ver: i64| super::DirectorySnapshotShare {
+        id: id.into(),
+        target_kind: ShareTargetKind::Thread,
+        target_id: tid.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        emails: Vec::new(),
+        permission: SharePermission::Write,
+        writes_paused: false,
+        version: ver,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let _ = super::apply_directory_reconciliation(&core, 1, &[snap("srv-hop-1", 1)], &[]).await?;
+    let _ = super::apply_directory_reconciliation(&core, 2, &[snap("srv-hop-2", 2)], &[]).await?;
+
+    let caller = super::ExternalCallerIdentity::hosted_staff(
+        "peer-bob",
+        "bob@acme.example",
+        "acme.example",
+        Some("acme.example"),
+    );
+    let hosted_session = super::HostedSession::new_for_test(core.state.root.clone());
+    let qid = super::enqueue_hosted_external_turn(
+        &core,
+        &hosted_session,
+        super::ExternalTurnInput {
+            caller: &caller,
+            share_id: "srv-hop-1",
+            thread_id: &tid,
+            external_request_id: "req-via-alias-1",
+            kind: super::ExternalContextKind::Request,
+            text: "via alias",
+            min_share_set_version: None,
+        },
+    )?
+    .expect("alias enqueue admitted");
+    {
+        let st = core.state.store.lock();
+        let meta = st
+            .external_team_caller_for_request(&tid, &qid)?
+            .expect("caller meta");
+        assert_eq!(meta.caller.share_id, "srv-hop-1");
+    }
+    let qid_retry = super::enqueue_hosted_external_turn(
+        &core,
+        &hosted_session,
+        super::ExternalTurnInput {
+            caller: &caller,
+            share_id: "srv-hop-2",
+            thread_id: &tid,
+            external_request_id: "req-via-alias-1",
+            kind: super::ExternalContextKind::Request,
+            text: "via alias",
+            min_share_set_version: None,
+        },
+    )?
+    .expect("dedup retry admitted");
+    assert_eq!(qid_retry, qid);
+
+    let pre_rekey_id = {
+        let mut st = core.state.store.lock();
+        st.enqueue_request(
+            &tid,
+            "pre-rekey turn".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::external_team(&caller, &u1, "ext-pre-rekey"),
+            None,
+        )?
+        .0
+        .id
+    };
+    let _ = super::rpcs::revoke_live(&core, "srv-hop-2").await?;
+    {
+        let st = core.state.store.lock();
+        assert_eq!(
+            st.external_team_caller_for_request(&tid, &qid)?
+                .and_then(|m| m.outcome)
+                .as_deref(),
+            Some("canceled")
+        );
+        assert_eq!(
+            st.external_team_caller_for_request(&tid, &pre_rekey_id)?
+                .and_then(|m| m.outcome)
+                .as_deref(),
+            Some("canceled")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rekey_preserves_authorized_turns_cancels_on_narrow_and_warp_delete_cancels_when_blocked()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    let tid = create_thread(&core, "In-Flight Rekey Thread")?;
+    let caller = super::ExternalCallerIdentity::hosted_staff(
+        "peer-bob-1",
+        "bob@example.com",
+        "example.com",
+        Some("example.com"),
+    );
+    let snap = |id: &str, ver: i64, perm: super::SharePermission| super::DirectorySnapshotShare {
+        id: id.into(),
+        target_kind: ShareTargetKind::Thread,
+        target_id: tid.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Emails,
+        permission: perm,
+        writes_paused: false,
+        version: ver,
+        emails: vec!["bob@example.com".into()],
+        created_at_ms: 1000,
+        updated_at_ms: 1000 + ver,
+    };
+    let _ = super::apply_directory_reconciliation_for_owner(
+        &core,
+        Some("sub-alice"),
+        1,
+        &[snap("srv-hop-1", 1, super::SharePermission::Write)],
+        &[],
+    )
+    .await?;
+    let hosted_session = super::HostedSession::new_for_test(core.state.root.clone());
+    let qid = super::enqueue_hosted_external_turn(
+        &core,
+        &hosted_session,
+        super::ExternalTurnInput {
+            caller: &caller,
+            share_id: "srv-hop-1",
+            thread_id: &tid,
+            external_request_id: "req-across-rekey",
+            kind: super::ExternalContextKind::Request,
+            text: "survives unchanged rekey",
+            min_share_set_version: None,
+        },
+    )?
+    .expect("enqueue admitted");
+    let _ = super::apply_directory_reconciliation_for_owner(
+        &core,
+        Some("sub-alice"),
+        2,
+        &[snap("srv-hop-2", 2, super::SharePermission::Write)],
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        core.state
+            .store
+            .lock()
+            .external_team_caller_for_request(&tid, &qid)?
+            .and_then(|m| m.outcome),
+        None,
+        "authorized external turn enqueued before rekey must survive unchanged rekey"
+    );
+    let _ = super::apply_directory_reconciliation_for_owner(
+        &core,
+        Some("sub-alice"),
+        3,
+        &[snap("srv-hop-3", 3, super::SharePermission::Read)],
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        core.state
+            .store
+            .lock()
+            .external_team_caller_for_request(&tid, &qid)?
+            .and_then(|m| m.outcome)
+            .as_deref(),
+        Some("canceled"),
+        "narrowing rekey must cancel external turn enqueued under prior alias"
+    );
+
+    let warp_id = {
+        let mut st = core.state.store.lock();
+        st.create_warp("Blocked Delete Warp")?.id
+    };
+    let wt = create_thread(&core, "Warp Member")?;
+    {
+        let mut st = core.state.store.lock();
+        let _ = st.assign_warp(&wt, Some(&warp_id))?;
+    }
+    let wshare = TeamSharingDb::open(tmp.path(), &core.state.host)?.upsert_share(
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Warp,
+            target_id: warp_id.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: super::SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        },
+    )?;
+    let (wr_id, wq_id) = {
+        let mut st = core.state.store.lock();
+        let wr = st
+            .enqueue_request(
+                &wt,
+                "running warp ext turn".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::external_team(&caller, &wshare.id, "ext-warp-run"),
+                None,
+            )?
+            .0
+            .id;
+        let _ = st.claim_queued(&wt, Some(&wr))?.expect("claimed running");
+        let mut t = st.find_thread(&wt)?.expect("wt thread");
+        t.request_id = Some(wr.clone());
+        t.status = crate::model::Status::Running;
+        st.save_thread(&t)?;
+        let wq = st
+            .enqueue_request(
+                &wt,
+                "queued warp ext turn".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::external_team(&caller, &wshare.id, "ext-warp-q"),
+                None,
+            )?
+            .0
+            .id;
+        (wr, wq)
+    };
+    struct RootSignedOutDir(std::path::PathBuf);
+    impl super::TeamDirectory for RootSignedOutDir {
+        fn id(&self) -> &'static str {
+            "root-signed-out-warp-delete-test"
+        }
+        fn label(&self) -> &'static str {
+            "Root Signed Out Test Dir"
+        }
+        fn is_available(&self, _: &crate::app::Core) -> bool {
+            false
+        }
+        fn owner_subject(&self, c: &crate::app::Core) -> Option<Option<String>> {
+            (c.state.root == self.0).then_some(None)
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+    struct RootSignedOutMod(Arc<RootSignedOutDir>);
+    impl crate::modules::ExtensionModule for RootSignedOutMod {
+        fn id(&self) -> &'static str {
+            "root-signed-out-warp-delete-test"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+    let _ = crate::modules::register(Arc::new(RootSignedOutMod(Arc::new(RootSignedOutDir(
+        tmp.path().to_path_buf(),
+    )))));
+    {
+        let mut st = core.state.store.lock();
+        let revoked = super::on_warp_deleted(&core, &mut st, &warp_id)?;
+        assert_eq!(
+            revoked.running_external,
+            vec![(wt.clone(), wr_id.clone())],
+            "on_warp_deleted must return running external turns for caller stop even when sidecar revoke fails closed"
+        );
+        assert_eq!(
+            st.external_team_caller_for_request(&wt, &wq_id)?
+                .and_then(|m| m.outcome)
+                .as_deref(),
+            Some("canceled"),
+            "queued external request for deleted warp must cancel even when sidecar revoke fails closed"
+        );
+        assert_eq!(
+            st.external_team_caller_for_request(&wt, &wr_id)?
+                .and_then(|m| m.outcome)
+                .as_deref(),
+            Some("canceled"),
+            "running external request for deleted warp must be marked canceled in store"
+        );
+    }
+    let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.expect("db");
+    assert!(
+        db.get_share_by_target(ShareTargetKind::Warp, &warp_id)?
+            .is_some(),
+        "signed-out sidecar hosted warp revocation must stay fail-closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn peers_create_and_revoke_preserves_hosted_revoke_and_host_removal_guards() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let host_id = "host-local";
+    let owner = "sub-alice";
+    let mut db =
+        TeamSharingDb::open(tmp.path(), host_id)?.with_hosted_owner(Some(Some(owner.to_owned())));
+    let now = 1_700_000_000_000_i64;
+
+    // 1. Publish a hosted share locally (lost create ACK: remote_share_id='' while local_pending=1).
+    let hosted = db.upsert_share(UpsertShareInput {
+        id: None,
+        target_kind: ShareTargetKind::Thread,
+        target_id: "t-unconfirmed".to_owned(),
+        host_ids: vec![host_id.to_owned()],
+        audience_kind: AudienceKind::Emails,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![super::AclRecipient {
+            kind: RecipientKind::Email,
+            id: "bob@acme.test".to_owned(),
+        }],
+    })?;
+    // Claim outbound publish (sets ever_published=1), then lose the create ACK and revoke locally.
+    let create_pending = db
+        .directory_pending_state(ShareTargetKind::Thread, "t-unconfirmed")?
+        .expect("hosted create must queue pending upsert");
+    assert!(db.claim_directory_publish(
+        ShareTargetKind::Thread,
+        "t-unconfirmed",
+        create_pending.pending_gen,
+    )?);
+    let _ = db.revoke_share(&hosted.id)?;
+
+    // 2. Receive an overlapping earlier empty snapshot -> clears pending_kind='revoke' with
+    // `cleared_unconfirmed_revoke = 1` while retaining the revocation tombstone.
+    let _ = db.apply_directory_snapshot_for_owner(host_id, Some(owner), 1, &[], &[])?;
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("team-sharing.sqlite"))?;
+        let cleared: i64 = conn.query_row(
+            "SELECT cleared_unconfirmed_revoke FROM directory_share_versions WHERE target_kind='thread' AND target_id='t-unconfirmed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            cleared, 1,
+            "overlapping empty snapshot must set cleared_unconfirmed_revoke=1"
+        );
+    }
+
+    // 3. Create and revoke a Peers share on the same target -> advances
+    // `team_share_revocations.revoked_version` past `synced_local_version`.
+    let peer_share = db.upsert_share(UpsertShareInput {
+        id: None,
+        target_kind: ShareTargetKind::Thread,
+        target_id: "t-unconfirmed".to_owned(),
+        host_ids: vec![host_id.to_owned()],
+        audience_kind: AudienceKind::Peers,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![super::AclRecipient {
+            kind: RecipientKind::Peer,
+            id: "peer-bob".to_owned(),
+        }],
+    })?;
+    let _ = db.revoke_share(&peer_share.id)?;
+
+    // 4. Owner-aware reconciliation cleanup must keep the tombstone and `cleared_unconfirmed_revoke=1`.
+    let _ = db.drop_mismatched_pending_owners(owner)?;
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("team-sharing.sqlite"))?;
+        let cleared: i64 = conn.query_row(
+            "SELECT cleared_unconfirmed_revoke FROM directory_share_versions WHERE target_kind='thread' AND target_id='t-unconfirmed'",
+            [],
+            |r| r.get(0),
+        )?;
+        let tombstones: i64 = conn.query_row(
+            "SELECT count(*) FROM team_share_revocations WHERE target_kind='thread' AND target_id='t-unconfirmed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            cleared, 1,
+            "cleanup must preserve cleared_unconfirmed_revoke=1 across Peers create/revoke"
+        );
+        assert_eq!(
+            tombstones, 1,
+            "cleanup must preserve the revocation tombstone across Peers create/revoke"
+        );
+    }
+
+    // 5. Later snapshot reveals the lost-ACK hosted share -> must stay revoked (NOT reinstalled),
+    // retaining the tombstone and queuing a pending revoke for the revealed server share.
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        2,
+        &[super::DirectorySnapshotShare {
+            id: "srv-lost-ack".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-unconfirmed".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec![host_id.to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 2,
+            created_at_ms: now,
+            updated_at_ms: now + 5,
+        }],
+        &[],
+    )?;
+    assert!(
+        db.get_share_by_target(ShareTargetKind::Thread, "t-unconfirmed")?
+            .is_none(),
+        "revoked hosted share must NOT be reinstalled when later snapshot reveals lost-ACK create"
+    );
+    let pending = db
+        .directory_pending_state(ShareTargetKind::Thread, "t-unconfirmed")?
+        .expect("later snapshot must queue pending revoke for revealed server share");
+    assert_eq!(pending.pending_kind, "revoke");
+    assert_eq!(pending.remote_share_id, "srv-lost-ack");
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("team-sharing.sqlite"))?;
+        let tombstones: i64 = conn.query_row(
+            "SELECT count(*) FROM team_share_revocations WHERE target_kind='thread' AND target_id='t-unconfirmed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(tombstones, 1, "revocation tombstone must remain present");
+    }
+
+    // 6. Confirmed host-removal guard + delayed v1 + v3 re-add:
+    // v1 grants hosts A (host-local) and B; v2 removes A; Peers create/revoke on A advances
+    // revoked_version > synced_local_version; owner-aware cleanup MUST keep v2's remote-version
+    // guard so delayed v1 stays rejected, AND v3 re-adding A MUST apply cleanly (not falsely
+    // over-revoked by the Peers tombstone).
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        3,
+        &[super::DirectorySnapshotShare {
+            id: "srv-host-rm".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-host-rm".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec![host_id.to_owned(), "host-b".to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )?;
+    assert!(
+        db.get_share_by_target(ShareTargetKind::Thread, "t-host-rm")?
+            .is_some(),
+        "v1 granting host A and B must install share on A"
+    );
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        4,
+        &[super::DirectorySnapshotShare {
+            id: "srv-host-rm".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-host-rm".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec!["host-b".to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 2,
+            created_at_ms: now,
+            updated_at_ms: now + 10,
+        }],
+        &[],
+    )?;
+    assert!(
+        db.get_share_by_target(ShareTargetKind::Thread, "t-host-rm")?
+            .is_none(),
+        "v2 removing host A must drop local share on A"
+    );
+    let peer_rm = db.upsert_share(UpsertShareInput {
+        id: None,
+        target_kind: ShareTargetKind::Thread,
+        target_id: "t-host-rm".to_owned(),
+        host_ids: vec![host_id.to_owned()],
+        audience_kind: AudienceKind::Peers,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![super::AclRecipient {
+            kind: RecipientKind::Peer,
+            id: "peer-bob".to_owned(),
+        }],
+    })?;
+    let _ = db.revoke_share(&peer_rm.id)?;
+    let _ = db.drop_mismatched_pending_owners(owner)?;
+    // Delayed v1 snapshot arrives: MUST stay rejected because v2's remote-version guard survived.
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        4,
+        &[super::DirectorySnapshotShare {
+            id: "srv-host-rm".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-host-rm".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec![host_id.to_owned(), "host-b".to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )?;
+    assert!(
+        db.get_share_by_target(ShareTargetKind::Thread, "t-host-rm")?
+            .is_none(),
+        "delayed v1 snapshot must stay rejected after Peers create/revoke on removed host A"
+    );
+    // Newer v3 snapshot re-adding host A: MUST apply cleanly (Peers tombstone must not over-revoke).
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        5,
+        &[super::DirectorySnapshotShare {
+            id: "srv-host-rm".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-host-rm".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec![host_id.to_owned(), "host-b".to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 3,
+            created_at_ms: now,
+            updated_at_ms: now + 20,
+        }],
+        &[],
+    )?;
+    assert_eq!(
+        db.get_share_by_target(ShareTargetKind::Thread, "t-host-rm")?
+            .map(|s| s.id),
+        Some("srv-host-rm".to_owned()),
+        "v3 re-adding host A must install cleanly instead of being over-revoked by Peers tombstone"
+    );
+
+    // 7. Pending hosted revoke whose ACK has not completed (branch 2) stays revoked through
+    // a snapshot carrying the older active server share.
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        6,
+        &[super::DirectorySnapshotShare {
+            id: "srv-pend-rev".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-pend-rev".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec![host_id.to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )?;
+    let _ = db.revoke_share("srv-pend-rev")?;
+    let _ = db.apply_directory_snapshot_for_owner(
+        host_id,
+        Some(owner),
+        6,
+        &[super::DirectorySnapshotShare {
+            id: "srv-pend-rev".to_owned(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: "t-pend-rev".to_owned(),
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            host_ids: vec![host_id.to_owned()],
+            emails: vec!["bob@acme.test".to_owned()],
+            version: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )?;
+    assert!(
+        db.get_share_by_target(ShareTargetKind::Thread, "t-pend-rev")?
+            .is_none(),
+        "pending hosted revoke must stay revoked through a snapshot with the older active share"
+    );
+    assert_eq!(
+        db.directory_pending_state(ShareTargetKind::Thread, "t-pend-rev")?
+            .map(|p| p.pending_kind),
+        Some("revoke".to_owned())
+    );
     Ok(())
 }
