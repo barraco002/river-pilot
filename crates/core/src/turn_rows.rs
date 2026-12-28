@@ -127,6 +127,14 @@ pub(crate) fn set_test_background_catch_up_observer(
     }
 }
 
+/// Whether no background `catch_up` worker is queued or running for this store.
+#[cfg(test)]
+pub(crate) fn background_catch_up_idle(core: &Core) -> bool {
+    !CATCH_UP_QUEUES
+        .lock()
+        .contains_key(&(Arc::as_ptr(&core.state) as usize))
+}
+
 struct DispatcherGuard {
     state_key: usize,
     active: bool,

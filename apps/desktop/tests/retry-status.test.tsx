@@ -178,6 +178,91 @@ describe('retry countdown', () => {
     expect(html).not.toContain('attempt');
   });
 
+  it('names the busy model instead of the whole account when busyScope is model', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <RetryStatus
+            retry={{
+              attempt: 2,
+              maxAttempts: 0,
+              retryAt: new Date(now.getTime() + 12_000).toISOString(),
+              reason: 'rate limited, retrying in 12s: interactions: HTTP 429 Too Many Requests',
+              rateLimitedSince: new Date(now.getTime() - 8_000).toISOString(),
+              provider: 'Example',
+              model: 'gemini-2.5-pro',
+              busyScope: 'model',
+            }}
+          />,
+        );
+      });
+      const status = container.querySelector('[role="status"]');
+      expect(status?.textContent).toBe('Gemini 2.5 Pro on Example is busy, retrying in 12s');
+      expect(status?.getAttribute('aria-label')).toBe('Gemini 2.5 Pro on Example is busy, retrying');
+      expect(status?.textContent).not.toContain('for this account');
+      expect(status?.textContent).not.toContain('attempt');
+      await act(async () => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(status?.textContent).toBe('Gemini 2.5 Pro on Example is busy, retrying…');
+    } finally {
+      await act(async () => root.unmount());
+    }
+
+    vi.setSystemTime(now);
+    const noProvider = renderToStaticMarkup(
+      <RetryStatus
+        retry={{
+          attempt: 2,
+          maxAttempts: 0,
+          retryAt: new Date(now.getTime() + 4_000).toISOString(),
+          reason: 'rate limited',
+          rateLimitedSince: new Date(now.getTime() - 8_000).toISOString(),
+          model: 'gemini-2.5-pro',
+          busyScope: 'model',
+        }}
+      />,
+    );
+    expect(noProvider).toContain('Gemini 2.5 Pro is busy, retrying in 4s');
+    expect(noProvider).not.toContain('for this account');
+
+    const noModel = renderToStaticMarkup(
+      <RetryStatus
+        retry={{
+          attempt: 2,
+          maxAttempts: 0,
+          retryAt: new Date(now.getTime() + 4_000).toISOString(),
+          reason: 'rate limited',
+          rateLimitedSince: new Date(now.getTime() - 8_000).toISOString(),
+          provider: 'Example',
+          busyScope: 'model',
+        }}
+      />,
+    );
+    expect(noModel).toContain('Example is busy, retrying in 4s');
+    expect(noModel).not.toContain('for this account');
+
+    const absentScope = renderToStaticMarkup(
+      <RetryStatus
+        retry={{
+          attempt: 2,
+          maxAttempts: 0,
+          retryAt: new Date(now.getTime() + 4_000).toISOString(),
+          reason: 'rate limited',
+          rateLimitedSince: new Date(now.getTime() - 8_000).toISOString(),
+          provider: 'Example',
+        }}
+      />,
+    );
+    expect(absentScope).toContain('Example is busy, retrying in 4s');
+    expect(absentScope).not.toContain('for this account');
+  });
+
   it.each([0, -1000])('shows reconnecting without a countdown at %i ms', (delay) => {
     vi.useFakeTimers();
     vi.setSystemTime(now);

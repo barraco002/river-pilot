@@ -3742,6 +3742,70 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn has_peer_event(&self, recipient: &str, event_id: &str) -> Result<bool> {
+        let q = "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 AND id=?2) \
+                 OR EXISTS(SELECT 1 FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.id')=?2)";
+        Ok(self
+            .conn
+            .query_row(q, params![recipient, event_id], |r| r.get(0))?)
+    }
+
+    pub(crate) fn external_request_status_sql(has_tid: bool) -> String {
+        const RANK: &str = "CASE \
+            WHEN COALESCE(json_extract(t.body,'$.deleted'),0)!=0 OR COALESCE(json_extract(r.body,'$.outcome'),'')='canceled' THEN 3 \
+            WHEN json_extract(r.body,'$.state') IN ('queued','active') OR (COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired') AND r.id=json_extract(t.body,'$.requestId') AND COALESCE(json_extract(t.body,'$.stoppedByUser'),0)=0 AND COALESCE(json_extract(t.body,'$.stoppedByAll'),0)=0 AND COALESCE(json_extract(t.body,'$.placement'),'')!='retired' AND (json_extract(t.body,'$.failedOn') IS NOT NULL OR json_extract(t.body,'$.persistent.retryAfter') IS NOT NULL OR COALESCE(json_extract(t.body,'$.status'),'')='disconnected')) THEN 1 \
+            WHEN json_extract(r.body,'$.state')='completed' AND COALESCE(json_extract(r.body,'$.externalReplyDelivered'),0)=0 THEN 2 \
+            ELSE 3 END";
+        const MATCH: &str = "TRIM(COALESCE(json_extract(r.body,'$.hostedOwner'),''))=?3 \
+            AND LOWER(TRIM(COALESCE(json_extract(r.body,'$.externalTeamCaller.email'),json_extract(r.body,'$.caller.email'),'')))=?5 \
+            AND COALESCE(json_extract(r.body,'$.externalTeamCaller.shareId'),json_extract(r.body,'$.caller.shareId'),'') IN (SELECT value FROM json_each(?4)) \
+            AND ((json_extract(r.body,'$.caller.kind')='external_team' AND json_extract(r.body,'$.caller.peerId')=?1 AND json_extract(r.body,'$.caller.requestId')=?2) OR (json_extract(r.body,'$.externalTeamCaller.peerId')=?1 AND json_extract(r.body,'$.externalTeamCaller.requestId')=?2))";
+        let tf = if has_tid { " AND r.thread_id=?6" } else { "" };
+        format!(
+            "SELECT st, thread_id FROM (\
+                SELECT {RANK} AS st, r.thread_id FROM requests r INDEXED BY requests_external_team_caller_thread CROSS JOIN threads t ON t.id=r.thread_id WHERE json_extract(r.body,'$.caller.kind')='external_team'{tf} AND {MATCH} \
+                UNION ALL SELECT {RANK} AS st, r.thread_id FROM requests r INDEXED BY requests_external_team_undelivered CROSS JOIN threads t ON t.id=r.thread_id WHERE json_extract(r.body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(r.body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(r.body,'$.externalTeamCaller.requestId'),'')!=''{tf} AND {MATCH} \
+                UNION ALL SELECT {RANK} AS st, r.thread_id FROM requests r INDEXED BY requests_external_team_resumable CROSS JOIN threads t ON t.id=r.thread_id WHERE json_extract(r.body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired'){tf} AND {MATCH}\
+            ) ORDER BY st ASC LIMIT 1"
+        )
+    }
+
+    pub(crate) fn external_request_status(
+        &self,
+        peer_id: &str,
+        caller_email: Option<&str>,
+        share_ids: &[String],
+        request_id: &str,
+        thread_id: Option<&str>,
+        hosted_owner: Option<&str>,
+    ) -> Result<Option<(&'static str, String)>> {
+        if peer_id.is_empty() || request_id.is_empty() || share_ids.is_empty() {
+            return Ok(None);
+        }
+        let email = caller_email
+            .map(|e| e.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
+        let (shares, owner) = (
+            serde_json::to_string(share_ids)?,
+            hosted_owner.unwrap_or(""),
+        );
+        let sql = Self::external_request_status_sql(tid.is_some());
+        let mut args: Vec<&dyn rusqlite::ToSql> =
+            vec![&peer_id, &request_id, &owner, &shares, &email];
+        if let Some(ref t) = tid {
+            args.push(t);
+        }
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        const LABELS: [&str; 3] = ["running", "done", "canceled"];
+        Ok(row.map(|(st, id)| (LABELS[(st.clamp(1, 3) - 1) as usize], id)))
+    }
+
     pub(crate) fn external_reply_deliverable(&self, tid: &str, id: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM requests WHERE thread_id=?1 AND id=?2 \

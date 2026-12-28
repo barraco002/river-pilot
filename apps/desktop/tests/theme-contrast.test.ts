@@ -17,7 +17,7 @@ function block(css: string, selector: string): Record<string, string> {
 
 const base = `\n${readFileSync(baseStyle, 'utf8')}`;
 const themes = paletteStyles.map((file) => `\n${readFileSync(file, 'utf8')}`).join('');
-describe.each(palettes.filter(({ id }) => id !== 'river-pilot'))('$name', ({ id }) => {
+describe.each(palettes.filter(({ id }) => id !== 'river-pilot'))('$name', ({ id, forcedMode }) => {
   const light = block(themes, `:root[data-palette='${id}']`);
   const dark = block(themes, `:root[data-palette='${id}'][data-theme='dark']`);
 
@@ -25,20 +25,29 @@ describe.each(palettes.filter(({ id }) => id !== 'river-pilot'))('$name', ({ id 
     expect(Object.keys(light).filter((name) => !(name in dark))).toEqual([]);
   });
 
-  test.each([
-    ['light', { ...block(base, ':root'), ...light }],
-    // As the cascade resolves it: the theme's light block follows style.css's dark one.
+  const cases = (
     [
-      'dark',
-      { ...block(base, ':root'), ...block(base, ":root[data-theme='dark']"), ...light, ...dark },
-    ],
-  ] as const)('every text pair the window draws is readable in %s', (mode, values) => {
+      ['light', { ...block(base, ':root'), ...light }],
+      // As the cascade resolves it: the theme's light block follows style.css's dark one.
+      [
+        'dark',
+        {
+          ...block(base, ':root'),
+          ...block(base, ":root[data-theme='dark']"),
+          ...light,
+          ...dark,
+        },
+      ],
+    ] as const
+  ).filter(([mode]) => !forcedMode || mode === forcedMode);
+
+  test.each(cases)('every text pair the window draws is readable in %s', (mode, values) => {
     expect(unreadableText(values, mode)).toEqual([]);
   });
 });
 
 // River Pilot too: its values are style.css's own, and a button's edge is drawn from them.
-describe.each(palettes)('$name controls', ({ id }) => {
+describe.each(palettes)('$name controls', ({ id, forcedMode }) => {
   const own = (selector: string) => (id === 'river-pilot' ? {} : block(themes, selector));
   const light = { ...block(base, ':root'), ...own(`:root[data-palette='${id}']`) };
   const dark = {
@@ -47,19 +56,22 @@ describe.each(palettes)('$name controls', ({ id }) => {
     ...own(`:root[data-palette='${id}']`),
     ...own(`:root[data-palette='${id}'][data-theme='dark']`),
   };
+  const cases = (
+    [
+      ['light', light],
+      ['dark', dark],
+    ] as const
+  ).filter(([mode]) => !forcedMode || mode === forcedMode);
 
-  test.each([
-    ['light', light],
-    ['dark', dark],
-  ])('the edge of a button or a field stands out from what it sits on in %s', (_mode, values) => {
-    expect(faintControls(values)).toEqual([]);
-  });
+  test.each(cases)(
+    'the edge of a button or a field stands out from what it sits on in %s',
+    (_mode, values) => {
+      expect(faintControls(values)).toEqual([]);
+    },
+  );
 
   // `--brief` is style.css's own and no theme sets it, so every theme draws it over its own grounds.
-  test.each([
-    ['light', light],
-    ['dark', dark],
-  ])('brief text is readable on every ground in %s', (_mode, values) => {
+  test.each(cases)('brief text is readable on every ground in %s', (_mode, values) => {
     const faint = ['canvas', 'sidebar', 'panel', 'surface'].filter(
       (ground) => contrast(rgb(values.brief), rgb(values[ground])) < TEXT_CONTRAST,
     );

@@ -1465,7 +1465,14 @@ async fn gemini_preview_is_one_bounded_low_effort_text_request() {
     ])
     .await;
     let client = InteractionsClient::new(server.endpoint.clone(), fast_retries()).unwrap();
-    let preview = || client.preview_text("gemini-4-hydrogen", "Instructions", "Context".into());
+    let preview = || {
+        client.preview_text(
+            "gemini-4-hydrogen",
+            "Instructions",
+            "Context".into(),
+            Some("low"),
+        )
+    };
     assert_eq!(preview().await.unwrap().as_deref(), Some("Réponse reçue"));
     assert!(preview().await.unwrap().is_none());
     let error = preview().await.unwrap_err().to_string();

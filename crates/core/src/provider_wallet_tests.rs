@@ -716,6 +716,7 @@ async fn sanitizes_malformed_wallets_strips_unsafe_billing_url_and_respects_back
     let scope_key = crate::providers::session_scope_key("hosted-api");
     let (_, shared) = core.state.catalog.account_epoch_and_backoff(&scope_key);
     let _ = shared.record_rate_limit(
+        "m",
         0,
         Some(Duration::from_secs(5)),
         Duration::from_millis(50),

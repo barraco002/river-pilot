@@ -350,8 +350,7 @@ async fn a_sign_in_refreshed_mid_probe_does_not_end_the_outage() {
                 with_retries_with(&policy, None, Some(&shared), None, "m", |_| {
                     let (auth, url) = (auth.clone(), url.clone());
                     async move {
-                        let client = reqwest::Client::new();
-                        let sent = auth.send("test", || client.post(&url), None).await?;
+                        let sent = auth.send("test", |client| client.post(&url), None).await?;
                         if sent.response.status() == StatusCode::SERVICE_UNAVAILABLE {
                             Err(status(503, None))
                         } else {

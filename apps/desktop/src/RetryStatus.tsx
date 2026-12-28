@@ -1,4 +1,5 @@
 import { memo, useEffect, useState } from 'react';
+import { modelName } from './models';
 import type { RetryState } from './types';
 
 export const RetryStatus = memo(function RetryStatus({ retry }: { retry: RetryState }) {
@@ -18,7 +19,8 @@ export const RetryStatus = memo(function RetryStatus({ retry }: { retry: RetrySt
   const unreachable = clockTime(retry.unreachableSince);
   const limited = clockTime(retry.rateLimitedSince);
   const provider = retry.provider?.trim();
-  const busy = !!limited && !!provider;
+  const model = retry.model?.trim();
+  const busy = !!limited && (!!provider || (retry.busyScope === 'model' && !!model));
   const hint = unreachable ? ' · Stop to cancel or switch models' : '';
   const countdown = unreachable
     ? seconds > 0
@@ -31,12 +33,16 @@ export const RetryStatus = memo(function RetryStatus({ retry }: { retry: RetrySt
       : seconds > 0
         ? ` · in ${seconds}s`
         : '…';
+  const busySubject =
+    retry.busyScope === 'account'
+      ? `${provider} is busy for this account`
+      : retry.busyScope === 'model' && model
+        ? `${modelName(model)}${provider ? ` on ${provider}` : ''} is busy`
+        : `${provider} is busy`;
   const attempt = unreachable
     ? `Model service unavailable since ${unreachable} · retrying`
     : busy
-      ? retry.busyScope === 'service'
-        ? `${provider} is busy, retrying`
-        : `${provider} is busy for this account, retrying`
+      ? `${busySubject}, retrying`
       : limited
         ? `Rate limited since ${limited} · retrying · attempt ${retry.attempt}`
         : `Retrying · attempt ${retry.attempt} of ${retry.maxAttempts}`;

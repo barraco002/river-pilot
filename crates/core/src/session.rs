@@ -3698,7 +3698,7 @@ async fn run_in_session(
             if matches!(actor, Actor::Peer(_)) {
                 bail!("views is only for local app clients");
             }
-            crate::link::tail::views(core).await
+            crate::link::tail::views_for(core, !shared_client).await
         }
         Request::TranscriptPage {
             thread_id,
@@ -6232,6 +6232,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("team.metrics", Replay::Safe),
     ("team.directory.status", Replay::Safe),
     ("team.directory.sync", Replay::Unsafe),
+    ("team.directory.set_enabled", Replay::Unsafe),
 ];
 
 /// Backend method `method`'s `Replay`; `None` for a name that is no method.

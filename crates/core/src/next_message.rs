@@ -1469,14 +1469,9 @@ fn output(raw: &str) -> Generated {
     }
 }
 
-/// Whether `model`, a listed model id, is of a family Tab suggestions may
-/// use: fast, cheap models, the families the maintainer chose (OpenAI's
-/// `gpt-…-mini`, `-nano` and `-luna` chat models; Gemini 3 and later
-/// `flash`, `flash-lite` and `hydrogen`; Claude `haiku`). Besides the
-/// harness's reasoning-effort check for old GPT models, this is the one
-/// place a model's name decides anything about it (`crate::provider` infers
-/// nothing else from names): a deliberate exception. A name it does not
-/// know is simply not offered.
+/// The original fast-model picker, now the recommended tier. This also
+/// gates unmarked selections in next-message.toml: expanding this list
+/// would activate previously inert hand edits.
 pub(crate) fn fast_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1534,7 +1529,11 @@ pub(crate) fn offered(
     model: &str,
 ) -> bool {
     suggesting_provider(accounts, provider)
-        && fast_model(model)
+        // Existing fast selections were checked by their final segment only.
+        && (fast_model(model)
+            || (!model.is_empty()
+                && !crate::app::is_deployment_handle(model)
+                && !crate::app::excluded_family(&model.to_ascii_lowercase())))
         && plain_window(config, &format!("{}/{model}", provider.id))
 }
 
@@ -1629,12 +1628,17 @@ async fn preview_text(
     let endpoint = route.provider.endpoint();
     let retry = RetryPolicy::default();
     let dialect = route.dialect.clone();
+    // A provider's effort list can span several models. Keep the low hint for
+    // the original fast tier only; otherwise let the model choose its default.
+    let effort = (fast_model(&route.model)
+        && (dialect.efforts.is_empty() || dialect.efforts.iter().any(|e| e == "low")))
+    .then_some("low");
     match route.provider.api {
         Api::Responses => {
             HttpClient::new(endpoint, retry)?
                 .with_dialect(dialect)
                 .with_session(session)
-                .preview_text(&route.model, instructions, input)
+                .preview_text(&route.model, instructions, input, effort)
                 .await
         }
         Api::Messages => {
@@ -1648,7 +1652,7 @@ async fn preview_text(
             InteractionsClient::new(endpoint, retry)?
                 .with_dialect(dialect)
                 .with_session(session)
-                .preview_text(&route.model, instructions, input)
+                .preview_text(&route.model, instructions, input, effort)
                 .await
         }
         // Never offered (`suggesting_provider`).

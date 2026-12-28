@@ -32,6 +32,9 @@ pub(crate) struct Mock {
     pub(crate) refuse: bool,
     /// Holds each refresh's answer until notified.
     hold: Option<Arc<tokio::sync::Notify>>,
+    /// Holds only the next refresh's answer until notified (e.g. a stalled first
+    /// attempt whose retry should answer right away).
+    hold_next_refresh: Option<Arc<tokio::sync::Notify>>,
     /// Holds each refresh's answer, once it has rotated the token as a
     /// server does on receipt, until notified.
     hold_issued: Option<Arc<tokio::sync::Notify>>,
@@ -140,7 +143,7 @@ async fn token(
         record_user_agent(&mut mock, "token", &headers);
         mock.token_requests.push(form.clone());
         match form.get("grant_type").map(String::as_str) {
-            Some("refresh_token") => mock.hold.clone(),
+            Some("refresh_token") => mock.hold_next_refresh.take().or_else(|| mock.hold.clone()),
             Some("authorization_code") => mock.hold_code.clone(),
             _ => None,
         }
@@ -693,7 +696,7 @@ async fn a_refused_refresh_ends_the_session_and_an_outage_does_not() {
     let server = server().await;
     let root = tempfile::tempdir().unwrap();
     let session = signed_in(&server, &root).await;
-    server.mock.lock().unavailable = 2;
+    server.mock.lock().unavailable = 3;
     let error = session.credentials(Some("access-1")).await.unwrap_err();
     assert!(format!("{error:#}").contains("HTTP 503"), "{error:#}");
     assert!(session.status().ready, "an outage keeps the session");
@@ -870,12 +873,12 @@ async fn an_outage_does_not_ask_about_an_ended_session_on_every_turn() {
     refuse_renewals(&server, 503, "{}");
     let before = renewals(&server);
     assert!(Account::try_recover(&session, false).await.is_err());
-    // One question, asked again once as any renewal is.
-    assert_eq!(renewals(&server), before + 2);
+    // One question, retried up to the transient refresh budget as any renewal is.
+    assert_eq!(renewals(&server), before + 3);
     refuse_renewals(&server, 400, BLOCKED);
     assert!(!Account::try_recover(&session, false).await.unwrap());
     session.credentials(None).await.unwrap_err();
-    assert_eq!(renewals(&server), before + 2);
+    assert_eq!(renewals(&server), before + 3);
     assert_eq!(session.status().appeal_url, None);
     // Later it is asked again, and the answer is kept.
     session.0.inner.lock().asked_again = Instant::now().checked_sub(ASK_AGAIN);
@@ -1068,7 +1071,7 @@ async fn a_sign_in_server_out_of_reach_is_an_outage_of_that_server() {
 
     // An answer that renews nothing is no outage.
     session.0.inner.lock().credentials.as_mut().unwrap().issuer = server.issuer.clone();
-    server.mock.lock().unavailable = 2;
+    server.mock.lock().unavailable = 3;
     let error = reason(session.credentials(Some("access-1")).await.unwrap_err());
     assert!(
         matches!(error, CredentialError::Unavailable { .. }),
@@ -3715,4 +3718,231 @@ async fn oauth_start_and_exchange_403_return_plain_errors_and_clean_state() {
         message.contains(host) && message.contains("HTTP 403 Forbidden") && !message.contains('<'),
         "unexpected exchange metadata 403 error: {message:?}"
     );
+}
+
+#[tokio::test]
+async fn stalled_refresh_attempt_times_out_and_recovers_within_refresh_wait() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+
+    // Verify production timing defaults stay strictly inside `refresh_wait`
+    // and below 30 s per attempt.
+    assert_eq!(session.refresh_timeout(), Duration::from_secs(15));
+    assert_eq!(session.refresh_wait(), Duration::from_secs(60));
+    assert_eq!(
+        session.refresh_retry_delays(),
+        [Duration::from_millis(500), Duration::from_millis(1500)]
+    );
+    let worst_case = session.refresh_timeout() * (1 + session.refresh_retry_delays().len() as u32)
+        + session.refresh_retry_delays().into_iter().sum::<Duration>();
+    assert!(
+        session.refresh_timeout() < Duration::from_secs(30) && worst_case < session.refresh_wait(),
+        "refresh_timeout={:?}, worst_case={worst_case:?}, refresh_wait={:?}",
+        session.refresh_timeout(),
+        session.refresh_wait()
+    );
+
+    // Use fast test timings where `refresh_wait` (2 s) is far below the 30 s
+    // client default, so a stalled attempt only recovers if the dedicated
+    // per-attempt refresh timeout is applied.
+    session.set_refresh_timing(
+        Duration::from_secs(2),
+        Duration::from_millis(150),
+        [Duration::from_millis(20), Duration::from_millis(40)],
+    );
+    let stall = Arc::new(tokio::sync::Notify::new());
+    server.mock.lock().hold_next_refresh = Some(stall.clone());
+
+    let started = Instant::now();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            session.credentials(Some("access-1")),
+            session.credentials(Some("access-1")),
+        )
+    })
+    .await
+    .expect("stalled refresh must time out within the per-attempt budget and recover on retry");
+    let elapsed = started.elapsed();
+    stall.notify_waiters();
+
+    assert_eq!(first.unwrap().access_token, "access-2");
+    assert_eq!(second.unwrap().access_token, "access-2");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stalled refresh took {elapsed:?}, exceeding refresh_wait"
+    );
+    let refreshes: Vec<String> = requests_of(&server, "refresh_token")
+        .into_iter()
+        .map(|form| form["refresh_token"].clone())
+        .collect();
+    assert_eq!(refreshes, ["refresh-1", "refresh-1"]);
+}
+
+#[tokio::test]
+async fn refresh_recovers_after_two_consecutive_transient_failures() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    assert_eq!(
+        session.refresh_retry_delays(),
+        [Duration::from_millis(500), Duration::from_millis(1500)]
+    );
+    session.set_refresh_timing(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        [Duration::from_millis(10), Duration::from_millis(20)],
+    );
+    server.mock.lock().unavailable = 2;
+
+    let credentials = session
+        .credentials(Some("access-1"))
+        .await
+        .expect("two consecutive transient refresh failures should recover on the third attempt");
+    assert_eq!(credentials.access_token, "access-2");
+
+    let refreshes: Vec<String> = requests_of(&server, "refresh_token")
+        .into_iter()
+        .map(|form| form["refresh_token"].clone())
+        .collect();
+    assert_eq!(refreshes, ["refresh-1", "refresh-1", "refresh-1"]);
+
+    let saved: Value =
+        serde_json::from_slice(&fs_err::read(root.path().join("sign-ins/test.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["access_token"], "access-2");
+    assert_eq!(saved["refresh_token"], "refresh-2");
+}
+
+#[tokio::test]
+async fn require_reauth_marks_session_in_memory_when_disk_save_fails() {
+    use crate::providers::Readiness;
+
+    // 1. Plain `invalid_grant` with an unwritable session directory still marks
+    //    the session `RequiresReauth` in memory and prevents repeat `/token` calls.
+    {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        server.mock.lock().refuse = true;
+        fs_err::remove_dir_all(root.path().join("sign-ins")).unwrap();
+
+        let error = SessionAuth::credentials(&session, Some("access-1"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Sign in to Test Service again"));
+        assert!(!root.path().join("sign-ins").exists());
+        assert_eq!(Account::readiness(&session), Readiness::RequiresReauth);
+        let status = session.status();
+        assert!(status.requires_reauth && !status.ready, "{status:?}");
+
+        let before = renewals(&server);
+        assert_eq!(before, 1);
+        SessionAuth::credentials(&session, None).await.unwrap_err();
+        SessionAuth::credentials(&session, Some("access-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            renewals(&server),
+            before,
+            "subsequent credential calls must not hit /token again"
+        );
+    }
+
+    // 2. `invalid_grant` carrying an appeal URL marks the session `Blocked` in
+    //    memory even when disk save fails, with zero subsequent `/token` calls.
+    {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        session.appeals_at(APPEAL);
+        refuse_renewals(&server, 400, BLOCKED);
+        fs_err::remove_dir_all(root.path().join("sign-ins")).unwrap();
+
+        let error = SessionAuth::credentials(&session, Some("access-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), BLOCKED_TEXT);
+        assert_eq!(Account::readiness(&session), Readiness::Blocked(APPEAL));
+        assert_eq!(session.status().appeal_url.as_deref(), Some(APPEAL));
+
+        let before = renewals(&server);
+        assert_eq!(before, 1);
+        let again = SessionAuth::credentials(&session, None).await.unwrap_err();
+        assert_eq!(format!("{again:#}"), BLOCKED_TEXT);
+        assert_eq!(
+            renewals(&server),
+            before,
+            "blocked session must not hit /token again"
+        );
+    }
+
+    // 3. A concurrent newer sign-in that bumped `epoch` is not clobbered when
+    //    an earlier refresh fails to persist `require_reauth`.
+    {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        server.mock.lock().refuse = true;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        server.mock.lock().hold_next_refresh = Some(hold.clone());
+
+        let stale = session.clone();
+        let stale_refresh =
+            tokio::spawn(async move { SessionAuth::credentials(&stale, Some("access-1")).await });
+        until_done("stale refresh reached /token", || renewals(&server) == 1).await;
+
+        // Sign out and sign in anew, advancing `epoch` while the stale refresh
+        // is still in flight.
+        session.sign_out().await.unwrap();
+        let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+        assert_eq!(approve(&server, &url, Some(&server.issuer)).await, 200);
+        settled(&session).await;
+        assert_eq!(Account::readiness(&session), Readiness::Ready);
+
+        // Now make disk unwritable and let the stale refresh receive 400.
+        fs_err::remove_dir_all(root.path().join("sign-ins")).unwrap();
+        hold.notify_one();
+        stale_refresh.await.unwrap().unwrap_err();
+
+        assert_eq!(Account::readiness(&session), Readiness::Ready);
+        assert_eq!(
+            SessionAuth::credentials(&session, None)
+                .await
+                .unwrap()
+                .access_token,
+            "access-2"
+        );
+    }
+
+    // 4. A concurrent sign-in attempt that bumped only `generation` (during an
+    //    `asks_again` check) is not clobbered when disk save fails.
+    {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        refuse_renewals(&server, 400, r#"{"error":"invalid_grant"}"#);
+        SessionAuth::credentials(&session, Some("access-1"))
+            .await
+            .unwrap_err();
+        session.appeals_at(APPEAL);
+        refuse_renewals(&server, 400, BLOCKED);
+
+        let hold = Arc::new(tokio::sync::Notify::new());
+        server.mock.lock().hold_next_refresh = Some(hold.clone());
+        let before = renewals(&server);
+        let asking = session.clone();
+        let asking = tokio::spawn(async move { Account::try_recover(&asking, false).await });
+        until_done("asks_again reached /token", || renewals(&server) > before).await;
+
+        session.begin_relayed(43117).await.unwrap();
+        fs_err::remove_dir_all(root.path().join("sign-ins")).unwrap();
+        hold.notify_one();
+        assert!(asking.await.unwrap().is_err());
+
+        assert_eq!(Account::readiness(&session), Readiness::Pending);
+        session.cancel();
+        assert_eq!(Account::readiness(&session), Readiness::RequiresReauth);
+        assert_eq!(session.status().appeal_url, None);
+    }
 }

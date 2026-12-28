@@ -235,7 +235,7 @@ mod tests {
         };
         let request = Request {
             input,
-            ..Request::preview("gpt-test", "", String::new())
+            ..Request::preview("gpt-test", "", String::new(), Some("low"))
         };
         let retry = RetryPolicy {
             attempts: 1,

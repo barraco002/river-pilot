@@ -26,7 +26,7 @@ use crate::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, Request, RequestError,
         ResponsesClient, RetryPolicy, Routing, SentResponse, SessionAuth, SharedBackoff, SseFrames,
         StreamDiagnostics, StreamEvent, StreamPhase, Usage, affordable_output, format_http_error,
-        http_client_awaiting_headers, quota_error, read_http_error, retry_after, with_retries_with,
+        quota_error, read_http_error, retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -47,7 +47,6 @@ pub const CHUNK: &str = "chat.completion.chunk";
 pub struct ChatClient {
     authorizer: Authorizer,
     dialect: Dialect,
-    http: reqwest::Client,
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
     refused: Mutex<HashSet<String>>,
@@ -60,7 +59,6 @@ impl ChatClient {
         Ok(Self {
             authorizer: Authorizer::new(endpoint)?,
             dialect: Dialect::default(),
-            http: http_client_awaiting_headers()?,
             retry,
             headers: reqwest::header::HeaderMap::new(),
             refused: Mutex::new(HashSet::new()),
@@ -121,10 +119,10 @@ impl ChatClient {
     /// The models `GET <base>/models` lists.
     pub async fn models(&self) -> Result<Vec<ModelEntry>> {
         let url = self.endpoint().url("models");
-        crate::auth::list_models(&self.authorizer, &url, || self.http.get(&url)).await
+        crate::auth::list_models(&self.authorizer, &url, |http| http.get(&url)).await
     }
 
-    fn completion_request(&self, body: &Value) -> reqwest::RequestBuilder {
+    fn completion_request(&self, http: &reqwest::Client, body: &Value) -> reqwest::RequestBuilder {
         let mut headers = self.headers.clone();
         if self.dialect.open_router {
             // https://openrouter.ai/docs/app-attribution. No user or thread
@@ -142,8 +140,7 @@ impl ChatClient {
                     .or_insert(reqwest::header::HeaderValue::from_static(value));
             }
         }
-        self.http
-            .post(self.endpoint().url("chat/completions"))
+        http.post(self.endpoint().url("chat/completions"))
             .headers(headers)
             .json(body)
     }
@@ -155,7 +152,7 @@ impl ChatClient {
     ) -> Result<SentResponse, RequestError> {
         let send = self.authorizer.send(
             "chat/completions",
-            || self.completion_request(body),
+            |http| self.completion_request(http, body),
             resends,
         );
         let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
@@ -225,7 +222,8 @@ impl ChatClient {
         sink: &EventSink,
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let SentResponse { response, sent_at } = self.send(body, resends).await?;
+        let sent = self.send(body, resends).await?;
+        let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
@@ -1047,6 +1045,12 @@ fn stream_error(error: &Value, message: String) -> RequestError {
             after: None,
             scope: BusyScope::Service,
         }
+    } else if names.contains(&"account_rate_limit_exceeded") {
+        RequestError::RateLimited {
+            message,
+            after: None,
+            scope: BusyScope::Account,
+        }
     } else if names
         .iter()
         .any(|name| matches!(*name, "rate_limit_exceeded" | "rate_limit_error"))
@@ -1055,7 +1059,7 @@ fn stream_error(error: &Value, message: String) -> RequestError {
         RequestError::RateLimited {
             message,
             after: None,
-            scope: BusyScope::Account,
+            scope: BusyScope::Model,
         }
     } else if names
         .iter()

@@ -988,9 +988,16 @@ async fn stand(
         let tx = tx.clone();
         async move {
             let path = uri.path().to_owned();
+            let unsupported = body["model"] == "gpt-5-pro"
+                && body["reasoning"]
+                    .get("effort")
+                    .is_some_and(|effort| effort != "high");
             let (release, wait) = tokio::sync::oneshot::channel::<StatusCode>();
             tx.send(((path.clone(), headers, body), release)).unwrap();
             let status = wait.await.unwrap();
+            if unsupported {
+                return (StatusCode::BAD_REQUEST, "Unsupported effort".into());
+            }
             if !status.is_success() {
                 return (status, String::new());
             }
@@ -1119,11 +1126,9 @@ async fn preview_stand(change: Change) -> Result<()> {
             crate::config::patch_file(&path, json!({"nextMessage": {"model":model}}))?.next_message;
         Ok(())
     };
-    // Off, and models never offered: nothing is sent.
+    // Off, unlisted or invalid: nothing is sent.
     for small in [
         "",
-        "stand/gpt-main",
-        "stand/moonshotai/Kimi-K3.1-Pro",
         "stand/gpt-unknown-mini",
         "elsewhere/gpt-test-mini",
         "gpt-test-mini",
@@ -1310,9 +1315,9 @@ async fn off_by_default_nothing_is_listed_or_sent() -> Result<()> {
     Ok(())
 }
 
-/// The families offered, and nothing inferred for a name it does not know.
+/// The original fast tier remains recommended, without guessing for other names.
 #[test]
-fn only_fast_model_families_are_offered_by_name() {
+fn only_fast_model_families_are_recommended_by_name() {
     for fast in [
         "gpt-5.4-mini",
         "gpt-5-nano",
@@ -1411,7 +1416,7 @@ impl crate::providers::Account for TestAccount {
     }
 }
 
-/// Settings' picker offers exactly what a suggestion may use: fast models
+/// Settings' picker offers exactly what a suggestion may use: chat models
 /// of a provider that is not Chat Completions, whose credential needs no
 /// sign-in or names an account that can be pinned; a window override that
 /// sends another model id or header takes a model out.
@@ -1439,27 +1444,131 @@ fn the_picker_offers_only_models_a_suggestion_may_use() {
     let loose: Provider = serde_json::from_value(json!({"id":"loose","api":"interactions","baseUrl":"http://127.0.0.1:1/v1","credential":"session:loose"})).unwrap();
     let missing: Provider = serde_json::from_value(json!({"id":"missing","api":"responses","baseUrl":"http://127.0.0.1:1/v1","credential":"session:nobody"})).unwrap();
     assert!(offered(&config, &accounts, &plain, "gpt-test-mini"));
-    assert!(!offered(&config, &accounts, &plain, "gpt-main"));
+    assert!(offered(&config, &accounts, &plain, "gpt-main"));
+    assert!(!offered(&config, &accounts, &plain, "text-embedding-3"));
+    assert!(!offered(&config, &accounts, &plain, "dep-6b6b20bd998f"));
+    assert!(!offered(&config, &accounts, &plain, "ep-e951a2c4/gpt-main"));
+    assert!(!offered(
+        &config,
+        &accounts,
+        &plain,
+        "Qwen/Qwen3-Embedding-8B"
+    ));
     assert!(offered(&config, &accounts, &pinned, "claude-haiku-4-5"));
     // Never a Chat Completions provider, never an account that cannot be
     // pinned or is not there.
     assert!(!offered(&config, &accounts, &chat, "gpt-test-mini"));
     assert!(!offered(&config, &accounts, &loose, "gemini-3.5-flash"));
     assert!(!offered(&config, &accounts, &missing, "gpt-test-mini"));
-    // A window override that sends another model id is not offered.
-    config.models.insert(
-        "plain/gpt-test-mini".into(),
-        serde_json::from_value(json!({"windows":{"272000":{"modelId":"gpt-test-mini-big"}}}))
-            .unwrap(),
-    );
-    let window = config.window("plain/gpt-test-mini", 0);
-    if config
-        .model_info("plain/gpt-test-mini")
-        .windows
-        .contains_key(&window.to_string())
-    {
-        assert!(!offered(&config, &accounts, &plain, "gpt-test-mini"));
+    // Check both tiers at the active window, not a hypothetical override.
+    for model in ["gpt-test-mini", "gpt-main"] {
+        for over in [json!({"modelId":"other"}), json!({"header":"x-large"})] {
+            config.models.insert(
+                format!("plain/{model}"),
+                serde_json::from_value(
+                    json!({"contextWindows":[272000],"windows":{"272000":over}}),
+                )
+                .unwrap(),
+            );
+            assert!(!offered(&config, &accounts, &plain, model));
+        }
     }
+}
+
+#[tokio::test]
+async fn a_saved_fast_model_still_routes_through_its_deployment_namespace() -> Result<()> {
+    let (root, store, _) = fixture()?;
+    let (url, _, _, server) = stand(&["ep-e951a2c4/gpt-5-mini"], "Verify it.").await?;
+    let core = core_with(&root, store, vec![provider("relay", "responses", &url)])?;
+    fs_err::write(
+        root.path().join("next-message.toml"),
+        "model = \"relay/ep-e951a2c4/gpt-5-mini\"\n",
+    )?;
+    let saved = crate::config::load(&root.path().join("config.toml"))?.next_message;
+    let route = target(&core.state, &saved.model).await.unwrap();
+    assert_eq!(route.provider.id, "relay");
+    assert_eq!(route.model, "ep-e951a2c4/gpt-5-mini");
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn compatible_models_require_an_explicit_selection_and_use_the_listed_route() -> Result<()> {
+    const KIMI: &str = "moonshotai/Kimi-K3.1-Pro";
+    const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+    let (root, store, seq) = fixture()?;
+    let path = root.path().join("config.toml");
+    let side = root.path().join("next-message.toml");
+    let (url, mut posted, seen, server) = stand(
+        &["gpt-main", "gpt-test-mini", KIMI, DEEPSEEK, "gpt-5-pro"],
+        "Verify it.",
+    )
+    .await?;
+    let core = core_with(&root, store, vec![provider("relay", "responses", &url)])?;
+    core.state
+        .store
+        .lock()
+        .patch(json!({"id":CHAT,"model":"relay/gpt-main"}))?;
+    for model in ["gpt-main", KIMI, DEEPSEEK] {
+        let original = format!("model = \"relay/{model}\"\n");
+        fs_err::write(&side, &original)?;
+        core.state.config.lock().next_message = crate::config::load(&path)?.next_message;
+        assert!(suggest(&core, CHAT, seq).await.is_none());
+        assert_eq!(fs_err::read_to_string(&side)?, original);
+    }
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(posted.try_recv().is_err());
+    let config = core.state.config.lock().clone();
+    let list = crate::app::models(&config, &core.state.catalog, false).await?;
+    let row = |id: &str| {
+        list["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model"] == id)
+            .unwrap()
+    };
+    assert_eq!(row("gpt-test-mini")["nextMessage"], true);
+    for id in [KIMI, DEEPSEEK, "gpt-5-pro"] {
+        assert_eq!(
+            row(id)["nextMessage"],
+            false,
+            "older windows see only fast choices"
+        );
+        assert_eq!(row(id)["nextMessageCompatible"], true);
+        let reference = format!("relay/{id}");
+        crate::config::patch_file(&path, json!({"nextMessage":{"model":reference}}))?;
+        // The old strict side-file reader can parse the new write, but the
+        // old target's mandatory provider lookup cannot route it.
+        let old: crate::config::NextMessage = toml::from_str(&fs_err::read_to_string(&side)?)?;
+        assert!(crate::provider::split(&config.providers, &old.model).is_none());
+        let selected = crate::config::load(&path)?.next_message;
+        assert_eq!(selected.model, reference);
+        core.state.config.lock().next_message = selected;
+        let (draft, ()) = tokio::join!(suggest(&core, CHAT, seq), async {
+            let ((route, _, body), release) = tokio::time::timeout(DEADLINE, posted.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(route, "/v1/responses");
+            assert_eq!(body["model"], id);
+            assert!(body.get("reasoning").is_none());
+            assert_eq!(body["store"], false);
+            assert_eq!(body["tools"], json!([]));
+            release.send(axum::http::StatusCode::OK).unwrap();
+        });
+        assert_eq!(draft.as_deref(), Some("Verify it."));
+    }
+    // An older build can still change or clear the selection on rollback.
+    fs_err::write(&side, "model = \"relay/gpt-test-mini\"\n")?;
+    assert_eq!(
+        crate::config::load(&path)?.next_message.model,
+        "relay/gpt-test-mini"
+    );
+    fs_err::write(&side, "model = \"\"\n")?;
+    assert!(crate::config::load(&path)?.next_message.model.is_empty());
+    server.abort();
+    Ok(())
 }
 
 /// Chat Completions providers are never offered: no listing, no request.

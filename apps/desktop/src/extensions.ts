@@ -1,6 +1,6 @@
 import { registeredExtensions } from '@river-pilot-extensions';
 import type { ComponentType, ReactNode } from 'react';
-import type { Thread } from './types';
+import type { Thread, Warp } from './types';
 
 /** One diagnostic key/value row an extension may display in Settings -> About. */
 export interface ExtensionAboutRow {
@@ -20,6 +20,8 @@ export interface ThemePalette {
   readonly name: string;
   readonly about: string;
   readonly glass: boolean;
+  /** Locks the window to one light/dark mode regardless of OS or app preference. */
+  readonly forcedMode?: 'light' | 'dark';
   readonly wear?: (active: boolean) => void;
   /** Extra SVG content for the theme's miniature. */
   readonly swatch?: ReactNode;
@@ -67,6 +69,20 @@ export interface ExtensionMetadata {
   modules: ExtensionModuleInfo[];
 }
 
+export interface ExtensionSettingsPageProps {
+  readonly threads: readonly Thread[];
+  readonly warps: readonly Warp[];
+  fail(error: unknown): void;
+}
+export interface ExtensionSettingsPage {
+  readonly id: string;
+  readonly label: string;
+  readonly load: () => Promise<{
+    readonly default: ComponentType<ExtensionSettingsPageProps>;
+    readonly watchVisible?: (sharedClient: boolean, set: (on: boolean) => void) => () => void;
+  }>;
+}
+
 /**
  * Frontend extension contract for pluggable downstream modules.
  *
@@ -85,6 +101,7 @@ export interface FrontendExtension {
   readonly keptStorage?: readonly string[];
   readonly threadFlags?: readonly ExtensionThreadFlag[];
   readonly threadBadges?: (thread: ThreadBadgeInput) => readonly ExtensionThreadBadge[];
+  readonly settingsPages?: readonly ExtensionSettingsPage[];
 }
 
 export function getFrontendExtensions(): readonly FrontendExtension[] {

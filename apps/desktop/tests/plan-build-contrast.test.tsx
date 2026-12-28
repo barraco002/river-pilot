@@ -167,8 +167,10 @@ function measureBuildButton() {
   };
 }
 
-const cases = palettes.flatMap(({ id }) =>
-  (['light', 'dark'] as const).map((mode) => [id, mode] as const),
+const cases = palettes.flatMap(({ id, forcedMode }) =>
+  (forcedMode ? ([forcedMode] as const) : (['light', 'dark'] as const)).map(
+    (mode) => [id, mode] as const,
+  ),
 );
 
 describe('.plan-build button contrast', () => {

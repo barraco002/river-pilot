@@ -362,6 +362,13 @@ async fn a_reply_the_projector_has_not_folded_yet_triggers_background_catch_up_w
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_ups() -> Result<()>
 {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     let after = backfill(&core)?;
@@ -382,40 +389,56 @@ async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_
         )?;
     }
 
-    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let max_concurrent_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let runs_counter = runs.clone();
-    let active_counter = active_workers.clone();
-    let max_counter = max_concurrent_workers.clone();
-    let watched = ids[0].clone();
+    // Records every background pass, in order. The first pass waits at a
+    // gate before it folds, so every read below lands while it is in
+    // flight, however fast or slow the machine.
+    let passes = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let most_active = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started) = mpsc::channel::<()>();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = parking_lot::Mutex::new(Some((started_tx, gate)));
+    let (recorded, active_counter, most_counter) =
+        (passes.clone(), active.clone(), most_active.clone());
     turn_rows::set_test_background_catch_up_observer(
         &core,
-        Some(std::sync::Arc::new(move |thread_id| {
-            let now = active_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            max_counter.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
-            if thread_id == watched {
-                runs_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(Arc::new(move |thread_id| {
+            let now = active_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            most_counter.fetch_max(now, Ordering::SeqCst);
+            recorded.lock().push(thread_id.to_owned());
+            let first = gate.lock().take();
+            if let Some((started, gate)) = first {
+                let _ = started.send(());
+                // Dropping the sender, as a failed test does, also releases.
+                let _ = gate.recv();
             }
-            active_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            active_counter.fetch_sub(1, Ordering::SeqCst);
         })),
     );
-
-    let folding = turn_rows::FOLDING.lock();
-    // Repeated clicks on the same thread + a batch read across 5 distinct stale threads.
-    for _ in 0..10 {
-        let page = sync::turns(
+    let read = |id: &str| {
+        sync::turns(
             &core,
             TurnsArgs {
-                thread_id: Some(ids[0].clone()),
+                thread_id: Some(id.to_owned()),
                 thread_ids: Vec::new(),
                 before: None,
                 limit_bytes: None,
                 limit_rows: None,
                 full: false,
             },
-        )?;
-        assert_eq!(shown_ids(&page), ["ask"]);
+        )
+    };
+    // Holding `FOLDING` proves a read never waits for a fold.
+    let folding = turn_rows::FOLDING.lock();
+    // The first click finds the thread behind and starts the gated pass.
+    assert_eq!(shown_ids(&read(&ids[0])?), ["ask"]);
+    started
+        .recv_timeout(Duration::from_secs(60))
+        .context("the first click never started a background catch_up pass")?;
+    // Nine more clicks on the same thread and a batch read across all 5
+    // stale threads, all while that pass is in flight.
+    for _ in 1..10 {
+        assert_eq!(shown_ids(&read(&ids[0])?), ["ask"]);
     }
     let batch = sync::turns(
         &core,
@@ -430,47 +453,40 @@ async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_
     )?;
     assert_eq!(batch["entries"].as_array().map(Vec::len), Some(ids.len()));
     drop(folding);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let mut all_done = true;
-        for id in &ids {
-            let updated = sync::turns(
-                &core,
-                TurnsArgs {
-                    thread_id: Some(id.clone()),
-                    thread_ids: Vec::new(),
-                    before: None,
-                    limit_bytes: None,
-                    limit_rows: None,
-                    full: false,
-                },
-            )?;
-            if shown_ids(&updated) != ["ask", "later"] {
-                all_done = false;
-                break;
-            }
-        }
-        if all_done {
-            break;
-        }
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !turn_rows::background_catch_up_idle(&core) {
         ensure!(
-            std::time::Instant::now() < deadline,
-            "coalesced background catch_up never folded all threads"
+            Instant::now() < deadline,
+            "the background catch_up worker never drained its queue"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let total_runs = runs.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        (1..=2).contains(&total_runs),
-        "10 clicks must coalesce into at most 2 background catch_up passes, got {total_runs}"
+
+    // The in-flight pass may have read the thread before what a later click
+    // saw, so those clicks owe exactly one follow-up pass, queued behind
+    // nothing; the batch's other threads follow once each, in order.
+    let mut expected = vec![ids[0].clone(), ids[0].clone()];
+    expected.extend(ids[1..].iter().cloned());
+    assert_eq!(
+        *passes.lock(),
+        expected,
+        "10 clicks during one pass must coalesce into that pass and one follow-up, \
+         and each other stale thread must be caught up exactly once"
     );
     assert_eq!(
-        max_concurrent_workers.load(std::sync::atomic::Ordering::SeqCst),
+        most_active.load(Ordering::SeqCst),
         1,
         "distinct stale threads must drain through a single bounded background worker"
     );
+
+    for id in &ids {
+        assert_eq!(shown_ids(&read(id)?), ["ask", "later"]);
+    }
+    // A read of a current thread schedules nothing: no queued worker, and
+    // no pass that already ran.
+    assert!(turn_rows::background_catch_up_idle(&core));
+    assert_eq!(passes.lock().len(), expected.len());
 
     turn_rows::set_test_background_catch_up_observer(&core, None);
     caught_up(&core, after)?;

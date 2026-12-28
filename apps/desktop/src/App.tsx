@@ -390,6 +390,7 @@ import { shownNeed } from './citationMarkers';
 import {
   NeedsShown,
   markSeen,
+  needsHumanStore,
   openNeeds,
   pruneResolvedControls,
   readSeenNeeds,
@@ -512,6 +513,7 @@ import {
   type Action,
   type ActivityEvent,
   type Config,
+  type HostedRequestWait,
   type Item,
   type NeedsHuman,
   type NeedsYouNotice,
@@ -652,6 +654,11 @@ function rowAnchor(threadId: string): HTMLElement | null {
 }
 const EMPTY_QUEUED: QueuedMessage[] = [];
 const EMPTY_REQUESTS: OutstandingRequest[] = [];
+const EMPTY_HOSTED_REQUESTS: HostedRequestWait[] = [];
+const sameHostedWaits = (a: readonly HostedRequestWait[], b: readonly HostedRequestWait[]) =>
+  a === b ||
+  (a.length === b.length &&
+    a.every((x, i) => x.id === b[i].id && x.unreachableSince === b[i].unreachableSince));
 
 /**
  * Fills required provider configuration omitted by a slightly older daemon
@@ -1427,6 +1434,10 @@ export function App() {
     }
   }, [paneStored, workspacePanes, selected, sheet, closeSheet, setSurface]);
   const needsHuman = useSnapshot(snapshotStore, selectNeedsHuman);
+  useEffect(() => {
+    needsHumanStore.set(needsHuman ?? []);
+  }, [needsHuman]);
+  useEffect(() => () => needsHumanStore.set([]), []);
   const repoUrls = useSnapshot(snapshotStore, selectRepoUrls);
   const activeNeeds = openNeeds(needsHuman ?? []).length;
   // The thread that acts for the user: the sidebar's first icon opens it.
@@ -2322,11 +2333,17 @@ export function App() {
     const request = ++viewsRequest.current;
     viewsReading.current += 1;
     try {
-      const views = await invoke<{ outstandingRequests: OutstandingRequest[]; closable: string[] }>(
-        'views',
-      );
+      const views = await invoke<{
+        outstandingRequests: OutstandingRequest[];
+        hostedRequests?: HostedRequestWait[];
+        closable: string[];
+      }>('views');
       if (request !== viewsRequest.current) return;
-      setState((current) => ({ ...current, outstandingRequests: views.outstandingRequests }));
+      setState((current) => ({
+        ...current,
+        outstandingRequests: views.outstandingRequests,
+        hostedRequests: views.hostedRequests ?? EMPTY_HOSTED_REQUESTS,
+      }));
       const next = new Set(views.closable);
       // At once, not at the next render: a change that arrives before it
       // must be weighed against what was just read.
@@ -2357,6 +2374,19 @@ export function App() {
           ) || [...(changes.removed?.get(table) ?? [])].some((id) => !closableNow.current.has(id)),
       ),
   );
+  useEffect(() => {
+    if (!initialized) return;
+    let alive = true;
+    const refresh = () => {
+      if (alive) void loadViews();
+    };
+    const stop = listen('river-pilot-team-shares-changed', refresh);
+    void stop.then(refresh);
+    return () => {
+      alive = false;
+      void stop.then((unlisten) => unlisten());
+    };
+  }, [initialized, loadViews]);
   // The Dock badge is the Inbox count: questions and approvals waiting on the user.
   const waiting = inboxCounts(needsHuman).waiting;
   useEffect(() => {
@@ -6895,6 +6925,7 @@ export function App() {
               chatgpt={chatgpt}
               section={settings}
               threads={snap.threads}
+              warps={warps}
               sharedClient={sharedClient}
               close={() => setSettings(false)}
               fail={fail}
@@ -7948,6 +7979,7 @@ type ThreadChatSlotProps = Omit<
   | 'controlItems'
   | 'queued'
   | 'outstandingRequests'
+  | 'hostedRequests'
   | 'blockedThreads'
   | 'hasOpenNeed'
   | 'repoUrl'
@@ -7993,6 +8025,16 @@ const ThreadChatSlot = memo(function ThreadChatSlot({
     [id],
   );
   const outstandingRequests = useSnapshot(store, selectOutstanding, sameArrayByRef);
+  const selectHosted = useCallback(
+    (s: Snapshot) => {
+      const list = (s.hostedRequests ?? EMPTY_HOSTED_REQUESTS).filter(
+        (request) => request.callerId === id,
+      );
+      return list.length ? list : EMPTY_HOSTED_REQUESTS;
+    },
+    [id],
+  );
+  const hostedRequests = useSnapshot(store, selectHosted, sameHostedWaits);
   const selectBlocked = useCallback(
     (s: Snapshot): ReadonlySet<string> => {
       const requests = (s.outstandingRequests ?? EMPTY_REQUESTS).filter(
@@ -8046,6 +8088,7 @@ const ThreadChatSlot = memo(function ThreadChatSlot({
       controlItems={controlItems}
       queued={queued}
       outstandingRequests={outstandingRequests}
+      hostedRequests={hostedRequests}
       blockedThreads={blockedThreads}
       hasOpenNeed={hasOpenNeed}
       repoUrl={repoUrl}

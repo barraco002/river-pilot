@@ -4584,6 +4584,7 @@ async fn forward_events(
                         .rate_limited_since
                         .map(|since| chrono::DateTime::<chrono::Utc>::from(since).to_rfc3339()),
                     provider: retry.provider,
+                    model: retry.model,
                     busy_scope: retry.busy_scope,
                 });
                 emit(&core, &thread_id, RuntimeEvent::Retry { retry, discarded });

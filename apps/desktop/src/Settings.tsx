@@ -11,6 +11,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { act, backend } from './api';
 import { copyText } from './clipboard';
 import { suggestMyNextMessage } from './draftSuggestion';
+import { CompletionModelPicker } from './CompletionModelPicker';
 import { DaemonCapabilities, useEscape } from './hooks';
 import { useProviderEcho } from './providerEcho';
 import {
@@ -32,6 +33,7 @@ import {
   type KeyAction,
   type ProviderConfig,
   type Thread,
+  type Warp,
 } from './types';
 import { useModelCatalog } from './model-catalog';
 import { modelEffort, modelEfforts, rankModels } from './models';
@@ -62,7 +64,7 @@ import { panePerThread, paneStart, type PanePlacement } from './workspacePane';
 import { supportsInternalBrowser } from './workspace';
 import { SearchModeSettings, searchMode } from './SearchModeSettings';
 import { ThirdPartyLicenses } from './ThirdPartyLicenses';
-import { getFrontendExtensions } from './extensions';
+import { getFrontendExtensions, type ExtensionSettingsPageProps } from './extensions';
 import {
   SettingsGroup,
   SettingsMore,
@@ -229,6 +231,7 @@ export function Settings({
   chatgpt,
   section: initial,
   threads = [],
+  warps = [],
   sharedClient,
   close,
   fail,
@@ -241,6 +244,7 @@ export function Settings({
   section: SettingsSectionInput;
   /** The threads there are: removing a provider says which use it. */
   threads?: readonly Thread[];
+  warps?: readonly Warp[];
   /** Whether this window is an isolated shared-client window (`SHARED_CLIENT`), where host-admin config keys are refused. */
   sharedClient?: boolean;
   close(): void;
@@ -254,7 +258,7 @@ export function Settings({
     initial === 'connections';
   const wantsAddProvider = (target: SettingsSectionInput) =>
     typeof target === 'object' && target.page === 'endpoints' && Boolean(target.addProvider);
-  const [section, setSection] = useState<Page>(resolvedInitial.page);
+  const [section, setSection] = useState<string>(resolvedInitial.page);
   const [addProvider, setAddProvider] = useState(() => wantsAddProvider(initial));
   const [query, setQuery] = useState('');
   // A target chosen while Settings is open ends any search and turns the page.
@@ -309,8 +313,10 @@ export function Settings({
     );
     group?.scrollIntoView?.({ block: 'start' });
   }, [searching, section, initial, revealAsked]);
-  // Usage analytics: the page of Settings shown, and each one moved to.
-  useEffect(() => track({ event: 'view_opened', pane: 'settings', view: section }), [section]);
+  // Usage analytics: the built-in page of Settings shown, and each one moved to.
+  useEffect(() => {
+    if (section in LABELS) track({ event: 'view_opened', pane: 'settings', view: section as Page });
+  }, [section]);
   useEffect(() => {
     const find = (event: KeyboardEvent) => {
       // As in the app: an unmodified chord types in a text field instead.
@@ -330,7 +336,6 @@ export function Settings({
     window.addEventListener('keydown', find);
     return () => window.removeEventListener('keydown', find);
   }, [config]);
-  const shown = (id: Page) => searching || section === id;
   const page = (id: Page) => ({ id, label: LABELS[id], searching });
   const catalog = useModelCatalog(config);
   // Use the thread picker's provider names, but save and search by the full model ID.
@@ -497,6 +502,41 @@ export function Settings({
   );
   const capabilities = useContext(DaemonCapabilities);
   const isSharedClient = sharedClient ?? Boolean(updates.status?.clientOnly);
+  const failRef = useRef(fail);
+  useEffect(() => {
+    failRef.current = fail;
+  }, [fail]);
+  const [extPages, setExtPages] = useState<
+    { id: string; label: string; Component: React.ComponentType<ExtensionSettingsPageProps> }[]
+  >([]);
+  useEffect(() => {
+    const pages = getFrontendExtensions().flatMap((e) => e.settingsPages ?? []);
+    if (!pages.length) return;
+    let alive = true;
+    const stops: (() => void)[] = [];
+    const set = (p: (typeof extPages)[number], on: boolean) =>
+      alive &&
+      setExtPages((c) =>
+        on ? (c.some((x) => x.id === p.id) ? c : [...c, p]) : c.filter((x) => x.id !== p.id),
+      );
+    for (const { id, label, load } of pages)
+      void load()
+        .then(({ default: Component, watchVisible }) => {
+          if (!alive) return;
+          const p = { id, label, Component };
+          if (!watchVisible) set(p, true);
+          else stops.push(watchVisible(isSharedClient, (on) => set(p, on)));
+        })
+        .catch((err) => alive && failRef.current(err));
+    return () => {
+      alive = false;
+      stops.forEach((s) => s());
+      setExtPages([]);
+    };
+  }, [isSharedClient]);
+  const activeExt = extPages.find((e) => e.id === section);
+  const activePage = section in LABELS || activeExt ? section : 'general';
+  const shown = (id: string) => searching || activePage === id;
   const [byoProviderIds, setByoProviderIds] = useState<ReadonlySet<string>>(() => new Set());
   const reportOverComposer = useReportOverComposer();
   const openDevServers = useOpenDevServers();
@@ -517,31 +557,6 @@ export function Settings({
   );
   // What only a Mac has (the camera band, the island) shows only on one.
   const mac = isMac();
-  const completionPicker = () => {
-    const saved = config.nextMessage?.model;
-    if (saved === undefined) return null;
-    const path = 'nextMessage.model';
-    const value = String(edits.get(path)?.value ?? saved);
-    const options = new Set([saved, value]);
-    options.delete('');
-    for (const model of catalog.list?.models ?? []) {
-      if (model.nextMessage) options.add(model.id);
-    }
-    return (
-      <label>
-        <span>Tab completion model</span>
-        <select
-          data-search={path}
-          aria-describedby="tab-completion-model-help"
-          value={value}
-          onChange={(event) => set(['nextMessage', 'model'], event.target.value)}
-        >
-          <option value="">Choose a model</option>
-          {[...options].sort((a, b) => labelFor(a).localeCompare(labelFor(b))).map(modelOption)}
-        </select>
-      </label>
-    );
-  };
   const auto = (path: string[], current: 'auto' | 'ask', label: string) => (
     <label data-search={path.join('.')}>
       <span>{label}</span>
@@ -601,10 +616,11 @@ export function Settings({
             )}
           </div>
           <nav className="settings-nav" aria-label="Settings pages">
-            {PAGES.map(([id, label]) => (
+            {[...PAGES, ...extPages.map((e) => [e.id, e.label] as const)].map(([id, label]) => (
               <button
                 key={id}
-                aria-pressed={!searching && section === id}
+                data-page={id}
+                aria-pressed={!searching && activePage === id}
                 disabled={searching && !results.pages[id]}
                 onClick={() => {
                   if (!searching) setSection(id);
@@ -630,7 +646,9 @@ export function Settings({
         </div>
         <div className="settings-main">
           <div className="settings-head">
-            <h3>{searching ? 'Search results' : LABELS[section]}</h3>
+            <h3>
+              {searching ? 'Search results' : (activeExt?.label ?? LABELS[activePage as Page])}
+            </h3>
             {!searching && section === 'endpoints' && (
               <div className="provider-tools" ref={setProviderTools} />
             )}
@@ -1069,15 +1087,22 @@ export function Settings({
                   </p>
                   {config.nextMessage && (
                     <>
-                      {completionPicker()}
+                      <CompletionModelPicker
+                        catalog={catalog.error ? undefined : catalog.list}
+                        labels={modelLabels}
+                        value={String(
+                          edits.get('nextMessage.model')?.value ?? config.nextMessage.model,
+                        )}
+                        choose={(model) => set(['nextMessage', 'model'], model)}
+                      />
                       <p className="muted" id="tab-completion-model-help">
-                        A fast model from one of this computer&apos;s providers. After each reply,
-                        one small request sends it excerpts of the thread&apos;s recent messages,
-                        its instructions, and whether a plan waits to be built or a question was
-                        skipped (never their text; a plan you build is named by its title), and only
-                        for a thread that already uses that provider. Requests through a ChatGPT
-                        sign-in count toward its usage. For a chat on a linked host, choose the
-                        model on that host.
+                        Recommended models are fast. Other models may be slower or cost more. After
+                        each reply, one small request sends the chosen model excerpts of the
+                        thread&apos;s recent messages, its instructions, and whether a plan waits to
+                        be built or a question was skipped (never their text; a plan you build is
+                        named by its title), and only for a thread that already uses that provider.
+                        Requests through a ChatGPT sign-in count toward its usage. For a chat on a
+                        linked host, choose the model on that host.
                       </p>
                     </>
                   )}
@@ -1598,6 +1623,13 @@ export function Settings({
                   {!searching && <ThirdPartyLicenses />}
                 </SettingsGroup>
               </SettingsPage>
+            )}
+            {extPages.map(({ id, label, Component }) =>
+              shown(id) ? (
+                <SettingsPage key={id} id={id} label={label} searching={searching} reveal={reveal}>
+                  <Component threads={threads} warps={warps} fail={fail} />
+                </SettingsPage>
+              ) : null,
             )}
           </div>
           <div className="settings-footer">

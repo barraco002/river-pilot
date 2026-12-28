@@ -40,6 +40,17 @@ const META_PENDING_HOST_CLEAR_SEQ: &str = "pending_host_clear_seq";
 fn route_owner_key(id: &str) -> String {
     format!("hosted_route_owner:{id}")
 }
+fn route_probe_key(id: &str) -> String {
+    format!("hosted_route_probe:{id}")
+}
+fn del_route_meta(tx: &Connection, id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM team_meta WHERE key IN (?1,?2)",
+        params![route_owner_key(id), route_probe_key(id)],
+    )?;
+    Ok(())
+}
+pub(crate) type HostedRouteProbe = (String, String, Option<String>, Option<String>);
 fn upsert_route_conn(conn: &Connection, r: &RemoteRequestRoute) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO remote_request_routes(request_id,peer_id,caller_thread_id,share_id,deadline_ms,state) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -1586,6 +1597,8 @@ impl TeamSharingDb {
             }
             tx.execute("DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2", params![ns, peer_id])?;
             tx.execute("DELETE FROM team_reply_outbox WHERE peer_id=?1", [peer_id])?;
+            let rm = "DELETE FROM team_meta WHERE key IN (SELECT 'hosted_route_owner:'||request_id FROM remote_request_routes WHERE peer_id=?1 UNION ALL SELECT 'hosted_route_probe:'||request_id FROM remote_request_routes WHERE peer_id=?1)";
+            tx.execute(rm, [peer_id])?;
             tx.execute("DELETE FROM remote_request_routes WHERE peer_id=?1", [peer_id])?;
             tx.commit()?;
             Ok(acl_removed > 0)
@@ -2626,19 +2639,24 @@ impl TeamSharingDb {
     /// Commits a pending outbound request route via `TeamSharingDb::durable` (`synchronous=FULL`,
     /// macOS `fullfsync=ON`, and WAL checkpoint) so power loss cannot lose an accepted reply route.
     pub fn upsert_request_route_durable(&mut self, r: &RemoteRequestRoute) -> Result<()> {
-        self.upsert_hosted_request_route_durable(r, None)
+        self.upsert_hosted_request_route_durable(r, None, None)
     }
 
     pub(crate) fn upsert_hosted_request_route_durable(
         &mut self,
         r: &RemoteRequestRoute,
         owner: Option<&str>,
+        probe: Option<&HostedRouteProbe>,
     ) -> Result<()> {
         self.durable(|db| {
             let tx = db.write_tx()?;
             upsert_route_conn(&tx, r)?;
             if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
                 write_meta(&tx, &route_owner_key(&r.request_id), o)?;
+            }
+            if let Some(p) = probe {
+                let v = serde_json::to_string(p)?;
+                write_meta(&tx, &route_probe_key(&r.request_id), &v)?;
             }
             tx.commit()?;
             Ok(())
@@ -2650,15 +2668,18 @@ impl TeamSharingDb {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()))
     }
+    pub(crate) fn hosted_request_route_probe(&self, id: &str) -> Result<Option<HostedRouteProbe>> {
+        Ok(
+            read_meta(&self.conn, &route_probe_key(id))?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        )
+    }
 
     pub(crate) fn mark_request_route_delivered(&mut self, r: &RemoteRequestRoute) -> Result<()> {
         self.durable(|db| {
             let tx = db.write_tx()?;
             upsert_route_conn(&tx, r)?;
-            tx.execute(
-                "DELETE FROM team_meta WHERE key=?1",
-                [route_owner_key(&r.request_id)],
-            )?;
+            del_route_meta(&tx, &r.request_id)?;
             tx.commit()?;
             Ok(())
         })
@@ -2678,9 +2699,19 @@ impl TeamSharingDb {
                 "DELETE FROM remote_request_routes WHERE request_id=?1",
                 [id],
             )?;
-            tx.execute("DELETE FROM team_meta WHERE key=?1", [route_owner_key(id)])?;
+            del_route_meta(&tx, id)?;
             tx.commit()?;
             Ok(n > 0)
+        })
+    }
+
+    pub(crate) fn expire_request_route_durable(&mut self, id: &str) -> Result<()> {
+        self.durable(|db| {
+            db.conn.execute(
+                "UPDATE remote_request_routes SET deadline_ms=0 WHERE request_id=?1 AND state='pending_hosted' AND deadline_ms>0",
+                [id],
+            )?;
+            Ok(())
         })
     }
 
@@ -2724,13 +2755,17 @@ impl TeamSharingDb {
         )?)
     }
 
-    pub(crate) fn expired_pending_hosted_routes(
+    pub(crate) fn pending_hosted_routes(
         &self,
         now: i64,
+        expired: bool,
     ) -> Result<Vec<RemoteRequestRoute>> {
+        let cmp = if expired { "<=" } else { ">" };
         query_json(
             &self.conn,
-            "SELECT json_object('requestId',request_id,'peerId',peer_id,'callerThreadId',caller_thread_id,'shareId',share_id,'deadlineMs',deadline_ms,'state',state) FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms<=?1",
+            &format!(
+                "SELECT json_object('requestId',request_id,'peerId',peer_id,'callerThreadId',caller_thread_id,'shareId',share_id,'deadlineMs',deadline_ms,'state',state) FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms{cmp}?1 ORDER BY deadline_ms ASC,request_id ASC"
+            ),
             &[&now],
         )
     }
@@ -2869,6 +2904,8 @@ impl TeamSharingDb {
                     Self::clear_unverified_dir_ver_tx(&tx, t, ver, true)?;
                 }
             }
+            let rm = "DELETE FROM team_meta WHERE key IN (SELECT 'hosted_route_owner:'||request_id FROM remote_request_routes WHERE caller_thread_id=?1 UNION ALL SELECT 'hosted_route_probe:'||request_id FROM remote_request_routes WHERE caller_thread_id=?1)";
+            tx.execute(rm, [thread_id])?;
             let r1 = "DELETE FROM remote_request_routes WHERE caller_thread_id=?1";
             let r2 = "DELETE FROM remote_routes WHERE object_kind='thread' AND object_id=?1";
             tx.execute(r1, [thread_id])?;
@@ -2944,6 +2981,10 @@ impl TeamSharingDb {
             }
             tx.execute("DELETE FROM share_activity", [])?;
             tx.execute("DELETE FROM hosted_peer_relays", [])?;
+            tx.execute(
+                "DELETE FROM team_meta WHERE key GLOB 'hosted_route_owner:*' OR key GLOB 'hosted_route_probe:*'",
+                [],
+            )?;
             tx.commit()?;
             Ok(cleared)
         })

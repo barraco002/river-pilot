@@ -25,9 +25,8 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
-        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent,
-        StreamPhase, Usage, format_http_error, http_client_awaiting_headers, read_http_error,
-        retry_after, with_retries_with,
+        SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent, StreamPhase, Usage,
+        format_http_error, read_http_error, retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -483,7 +482,6 @@ fn image_parts(body: &Value) -> usize {
 pub struct InteractionsClient {
     authorizer: Authorizer,
     dialect: Dialect,
-    http: reqwest::Client,
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
     /// Set once a request was too large to send in time and went through
@@ -499,7 +497,6 @@ impl InteractionsClient {
         Ok(Self {
             authorizer: Authorizer::new(endpoint)?,
             dialect: Dialect::default(),
-            http: http_client_awaiting_headers()?,
             retry,
             headers: reqwest::header::HeaderMap::new(),
             left_out: Mutex::new(None),
@@ -568,18 +565,17 @@ impl InteractionsClient {
                 if !page.is_empty() {
                     url.query_pairs_mut().append_pair("pageToken", &page);
                 }
-                let response = self
+                let sent = self
                     .authorizer
-                    .fetch("models", || {
-                        self.http
-                            .get(url.clone())
+                    .fetch("models", |http| {
+                        http.get(url.clone())
                             .header("Api-Revision", API_REVISION)
                             .timeout(Duration::from_secs(20))
                     })
                     .await
                     .context("Listing Interactions models")?;
                 let (text, max_request_bytes) =
-                    crate::auth::read_listing_body(response, url.as_str(), "Interactions models")
+                    crate::auth::read_listing_body(sent, url.as_str(), "Interactions models")
                         .await?;
                 let body: Value =
                     serde_json::from_str(&text).context("Decoding Interactions models")?;
@@ -625,8 +621,9 @@ impl InteractionsClient {
         model: &str,
         instructions: &str,
         input: String,
+        effort: Option<&str>,
     ) -> Result<Option<String>> {
-        let mut body = body(&Request::preview(model, instructions, input))?;
+        let mut body = body(&Request::preview(model, instructions, input, effort))?;
         body["generation_config"]["thinking_summaries"] = json!("none");
         body["generation_config"]["max_output_tokens"] = json!(PREVIEW_OUTPUT_TOKENS);
         let (sink, events) = tokio::sync::mpsc::channel(1);
@@ -671,9 +668,8 @@ impl InteractionsClient {
             }
         };
         let started = Instant::now();
-        let build = || {
-            let request = self
-                .http
+        let build = |http: &reqwest::Client| {
+            let request = http
                 .post(&url)
                 .header("Api-Revision", API_REVISION)
                 .headers(self.headers.clone());
@@ -712,25 +708,25 @@ impl InteractionsClient {
                     .await
             }
         };
-        let SentResponse { response, sent_at } =
-            tokio::time::timeout(self.retry.first_byte_timeout, send)
-                .await
-                .map_err(|_| {
-                    let message = match &upload {
-                        Some((upload, _)) => {
-                            stalled.store(upload.unfinished(), Ordering::Relaxed);
-                            format!(
-                                "Gemini sent no response headers within {:?} of sending {upload}",
-                                self.retry.first_byte_timeout
-                            )
-                        }
-                        None => format!(
-                            "Gemini sent no response headers within {:?}",
+        let sent = tokio::time::timeout(self.retry.first_byte_timeout, send)
+            .await
+            .map_err(|_| {
+                let message = match &upload {
+                    Some((upload, _)) => {
+                        stalled.store(upload.unfinished(), Ordering::Relaxed);
+                        format!(
+                            "Gemini sent no response headers within {:?} of sending {upload}",
                             self.retry.first_byte_timeout
-                        ),
-                    };
-                    retryable(message)
-                })??;
+                        )
+                    }
+                    None => format!(
+                        "Gemini sent no response headers within {:?}",
+                        self.retry.first_byte_timeout
+                    ),
+                };
+                retryable(message)
+            })??;
+        let (response, sent_at) = (sent.response, sent.sent_at);
         let status = response.status();
         if !status.is_success() {
             if byte_budget.is_some() {
@@ -1501,7 +1497,7 @@ impl Steps {
                     RequestError::RateLimited {
                         message,
                         after: retry_delay(error),
-                        scope: BusyScope::Account,
+                        scope: BusyScope::Model,
                     }
                 } else if transient || unusable_output {
                     retryable(message)

@@ -71,6 +71,17 @@ export function currentPalette(): ThemeChoice {
   return savedPalette() ?? 'mac';
 }
 
+/** The palette currently applied to the window (including hover previews). */
+export function appliedPalette(): ThemeChoice {
+  return worn ?? currentPalette();
+}
+
+/** Forced light/dark mode for `choice` when the theme is single-mode (e.g. dark-only). */
+export function paletteForcedMode(choice: ThemeChoice): 'light' | 'dark' | undefined {
+  if (choice.startsWith(USER)) return undefined;
+  return palettes.find((palette) => palette.id === choice)?.forcedMode;
+}
+
 /** The window's mode, as the root says it. */
 const mode = () => (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
 
@@ -121,9 +132,13 @@ export function applyPalette(palette: ThemeChoice) {
   else delete root.dataset.palette;
   if (glass) root.dataset.glass = '';
   else delete root.dataset.glass;
+  const prev = worn;
   worn = palette;
   wearColors(palette);
   for (const theme of palettes) theme.wear?.(theme.id === palette);
+  if (prev !== palette && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<ThemeChoice>(PALETTE_APPLIED_EVENT, { detail: palette }));
+  }
   if (own && !watching) {
     watching = true;
     // The colours set on the root are one mode's, so the other mode needs its own.
@@ -179,6 +194,7 @@ function blurBehindWindow(on: boolean) {
   return settled;
 }
 
+export const PALETTE_APPLIED_EVENT = 'river-pilot-palette-applied';
 export const PALETTE_CHOSEN_EVENT = 'river-pilot-palette-chosen';
 
 export function choosePalette(palette: ThemeChoice) {

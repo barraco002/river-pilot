@@ -891,6 +891,7 @@ fn set_active_shares_fence_at(root: &Path, active: bool) -> Result<()> {
 }
 
 pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> Result<()> {
+    cancel_unregister_hosted_directories(root);
     rpcs::stop_directory_reconcile_workers_for_root(root);
     let _g = rpcs::lock_share_mutations();
     if keep_host_identity {
@@ -2687,6 +2688,10 @@ pub struct DirectorySyncStatus {
     pub label: String,
     pub enabled: bool,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled_by_service: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_sync_ms: Option<i64>,
     pub share_set_version: i64,
@@ -2716,6 +2721,33 @@ pub trait TeamDirectory: Send + Sync + 'static {
         _: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<DirectoryHost>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    fn probe_owner_hosts<'a>(
+        &'a self,
+        c: &'a Core,
+        o: &'a str,
+        h: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<DirectoryHost>>>> {
+        Box::pin(async move {
+            if self.is_available(c) {
+                self.resolve_owner_hosts(c, o, h).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+    fn session_token(&self, core: &Core) -> Option<String> {
+        self.owner_subject(core).flatten()
+    }
+    fn check_eligibility<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn unregister_host<'a>(
+        &'a self,
+        _core: &'a Core,
+        _expected_session: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
     /// Implementations MUST cache minted attestation tokens until near expiry so
     /// repeated hosted P2P RPCs reuse pooled connections instead of rotating per call.
@@ -2773,11 +2805,13 @@ pub trait TeamDirectory: Send + Sync + 'static {
             .lock()
             .team_sharing
             .hosted_directory_enabled;
+        let available = self.is_available(core);
         DirectorySyncStatus {
             id: self.id().to_owned(),
             label: self.label().to_owned(),
             enabled,
-            available: self.is_available(core),
+            available,
+            eligible: available,
             ..Default::default()
         }
     }
@@ -2785,6 +2819,138 @@ pub trait TeamDirectory: Send + Sync + 'static {
 
 pub fn directories() -> Vec<Arc<dyn TeamDirectory>> {
     crate::modules::team_directories()
+}
+
+const MAX_UNREGISTER_ATTEMPTS: usize = 10;
+type UnregTask = (
+    u64,
+    tokio::task::AbortHandle,
+    Vec<(Arc<dyn TeamDirectory>, Option<String>)>,
+);
+static NEXT_UNREGISTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static HOSTED_UNREGISTER_TASKS: LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, UnregTask>>,
+> = LazyLock::new(Default::default);
+
+pub(crate) fn hosted_sharing_config_on(c: &crate::config::Config, peers_shared: bool) -> bool {
+    c.team_sharing.hosted_directory_enabled
+        && c.team_sharing.iroh_enabled != Some(false)
+        && !c.shared_daemon.enabled
+        && !peers_shared
+}
+
+pub(crate) fn apply_hosted_transition(core: &Core, had: bool, now: bool) {
+    if had && !now {
+        unregister_hosted_directories(core);
+    } else if now {
+        cancel_unregister_hosted_directories(&core.state.root);
+        if !had {
+            request_directory_reconcile(core);
+        }
+    }
+}
+
+pub(crate) fn cancel_unregister_hosted_directories(root: &Path) {
+    if let Some((_, abort, _)) = HOSTED_UNREGISTER_TASKS.lock().remove(root) {
+        abort.abort();
+    }
+}
+
+pub(crate) fn on_sign_in_changed(core: &Core) {
+    let Some((seq, sessions)) = HOSTED_UNREGISTER_TASKS
+        .lock()
+        .get(&core.state.root)
+        .map(|(seq, _, s)| (*seq, s.clone()))
+    else {
+        return;
+    };
+    if !sessions
+        .iter()
+        .any(|(d, init)| d.session_token(core) == *init)
+    {
+        let mut g = HOSTED_UNREGISTER_TASKS.lock();
+        if g.get(&core.state.root).is_some_and(|(s, ..)| *s == seq)
+            && let Some((_, abort, _)) = g.remove(&core.state.root)
+        {
+            abort.abort();
+        }
+    }
+}
+
+pub(crate) fn unregister_hosted_directories(core: &Core) {
+    rpcs::sync_directory_reconcile_worker(core);
+    let mut pending: Vec<_> = directories()
+        .into_iter()
+        .filter_map(|d| {
+            let tok = d.session_token(core);
+            (tok.is_some() || d.owner_subject(core).is_none()).then_some((tok, d))
+        })
+        .collect();
+    if pending.is_empty() {
+        return cancel_unregister_hosted_directories(&core.state.root);
+    }
+    let sessions = pending
+        .iter()
+        .map(|(t, d)| (d.clone(), t.clone()))
+        .collect();
+    let (weak, root) = (core.downgrade(), core.state.root.clone());
+    let seq = NEXT_UNREGISTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut g = HOSTED_UNREGISTER_TASKS.lock();
+    if let Some((_, abort, _)) = g.remove(&root) {
+        abort.abort();
+    }
+    let r = root.clone();
+    let handle = core.runtime().spawn(async move {
+        let mut backoff = std::time::Duration::from_secs(2);
+        let is_off =
+            |c: &Core| !hosted_sharing_config_on(&c.state.config.lock(), c.state.peers.is_shared());
+        for attempt in 0..MAX_UNREGISTER_ATTEMPTS {
+            let Some(c) = weak.upgrade().filter(|c| is_off(c)) else {
+                break;
+            };
+            let mut next = Vec::new();
+            for (tok, d) in pending {
+                if d.session_token(&c) != tok {
+                    continue;
+                }
+                if let Err(err) = d.unregister_host(&c, tok.as_deref()).await {
+                    if !is_off(&c) || d.session_token(&c) != tok {
+                        continue;
+                    }
+                    if attempt + 1 >= MAX_UNREGISTER_ATTEMPTS {
+                        tracing::warn!(dir = d.id(), attempts = attempt + 1, error = %format!("{err:#}"), "hosted host unregistration exhausted retries");
+                    } else {
+                        tracing::debug!(dir = d.id(), attempt = attempt + 1, error = %format!("{err:#}"), "retrying hosted host unregistration");
+                        next.push((tok, d));
+                    }
+                }
+            }
+            pending = next;
+            if pending.is_empty() || attempt + 1 >= MAX_UNREGISTER_ATTEMPTS {
+                break;
+            }
+            if let Some((_, _, sessions)) = HOSTED_UNREGISTER_TASKS
+                .lock()
+                .get_mut(&r)
+                .filter(|(s, ..)| *s == seq)
+            {
+                *sessions = pending.iter().map(|(t, d)| (d.clone(), t.clone())).collect();
+            }
+            let wait = if iroh_transport::has_test_probe_override(&r) {
+                std::time::Duration::from_millis(25)
+            } else {
+                let d = backoff;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(60));
+                d
+            };
+            tokio::time::sleep(wait).await;
+        }
+        let mut g = HOSTED_UNREGISTER_TASKS.lock();
+        if g.get(&r).is_some_and(|(s, ..)| *s == seq) {
+            g.remove(&r);
+        }
+    });
+    g.insert(root, (seq, handle.abort_handle(), sessions));
 }
 
 pub(crate) fn encode_route_hosts(host_ids: &[String]) -> String {
@@ -2857,6 +3023,15 @@ impl std::fmt::Display for TeamAttestationExpired {
 }
 
 impl std::error::Error for TeamAttestationExpired {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamSharingDisabled;
+impl std::fmt::Display for TeamSharingDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Team sharing has been turned off for now")
+    }
+}
+impl std::error::Error for TeamSharingDisabled {}
 
 /// Verifies a team directory coordinator attestation EdDSA JWT (`typ = river-pilot-team-attest+jwt`,
 /// `aud = river-pilot-team-v1`) against a cached JWKS document, binding `claims.endpoint_id`

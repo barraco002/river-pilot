@@ -18,6 +18,30 @@
     )
 )]
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Packed `(generation << 1) | u64::from(http1_only)`: changes on every toggle
+/// so cached clients can detect ABA flips without holding a lock.
+static HTTP1_ONLY: AtomicU64 = AtomicU64::new(0);
+
+/// Pin every client built from [`http_client`] to HTTP/1.1 (`["http/1.1"]` ALPN).
+pub fn set_http1_only(enabled: bool) {
+    let bit = u64::from(enabled);
+    let _ = HTTP1_ONLY.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        ((cur & 1) != bit).then_some(((cur >> 1).wrapping_add(1) << 1) | bit)
+    });
+}
+
+/// Whether [`http_client`] is currently pinned to HTTP/1.1.
+pub fn http1_only() -> bool {
+    (HTTP1_ONLY.load(Ordering::Acquire) & 1) != 0
+}
+
+/// Monotonic generation + flag state for lock-free cache invalidation.
+pub fn http1_only_state() -> u64 {
+    HTTP1_ONLY.load(Ordering::Acquire)
+}
+
 /// Install AWS-LC as the process-wide provider. A lost race with another caller
 /// is not an error: the first install wins and either provider is equivalent.
 pub fn install_default() {
@@ -36,8 +60,9 @@ pub fn install_default() {
 /// once into a shared `rustls::RootCertStore` / `rustls::ClientConfig`, and
 /// handed to each client with `tls_backend_preconfigured` (with a fresh
 /// per-client TLS resumption store, preserving WebPKI verification over the
-/// exact same roots, TLS 1.2/1.3, SNI, ALPN `http/1.1`, proxies, redirects,
-/// timeouts, and `https_only`).
+/// exact same roots, TLS 1.2/1.3, SNI, ALPN `h2` then `http/1.1` (or
+/// `http/1.1` alone when [`set_http1_only`] is enabled), proxies,
+/// redirects, timeouts, and `https_only`).
 ///
 /// Callers that need per-client TLS options must **not** start from
 /// [`http_client`]: `reqwest`'s `tls_backend_preconfigured` silently ignores
@@ -51,10 +76,20 @@ pub fn install_default() {
 /// iOS, Windows, Android), there is nothing to share and the builder is
 /// reqwest's own.
 pub fn http_client() -> reqwest::ClientBuilder {
+    http_client_for(http1_only())
+}
+
+/// Like [`http_client`], pinning HTTP/1.1 when `http1_only` is true.
+pub fn http_client_for(http1_only: bool) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
+    let builder = if http1_only {
+        builder.http1_only()
+    } else {
+        builder
+    };
     #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
     {
-        match cached_tls_config() {
+        match cached_tls_config(http1_only) {
             Some(tls) => builder.tls_backend_preconfigured(tls),
             None => builder,
         }
@@ -107,16 +142,19 @@ fn with_system_roots_cache<T>(f: impl FnOnce(&SystemRootsCache) -> T) -> Option<
         if store.is_empty() {
             return None;
         }
-        let tls_config = build_client_config(store)?;
+        let tls_config = build_client_config(store, false)?;
         *guard = Some(SystemRootsCache { tls_config, ders });
     }
     guard.as_ref().map(f)
 }
 
 #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
-fn cached_tls_config() -> Option<rustls::ClientConfig> {
+fn cached_tls_config(http1_only: bool) -> Option<rustls::ClientConfig> {
     with_system_roots_cache(|cache| {
         let mut tls = cache.tls_config.clone();
+        if http1_only {
+            tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
         // Keep TLS session resumption isolated per reqwest::Client while
         // sharing the underlying Arc<ServerCertVerifier> / RootCertStore.
         tls.resumption = rustls::client::Resumption::default();
@@ -149,10 +187,15 @@ fn build_roots_from(
 }
 
 /// Builds a `rustls::ClientConfig` matching reqwest's default rustls builder
-/// (`ALL_VERSIONS` = TLS 1.2 + TLS 1.3, WebPKI verifier over `store`, SNI
-/// enabled, ALPN `http/1.1`, no client auth).
+/// with its `http2` feature (`ALL_VERSIONS` = TLS 1.2 + TLS 1.3, WebPKI
+/// verifier over `store`, SNI enabled, ALPN `h2` then `http/1.1`, no client
+/// auth). A server that speaks HTTP/2 multiplexes every request onto one
+/// connection; one that does not picks `http/1.1`.
 #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
-fn build_client_config(store: rustls::RootCertStore) -> Option<rustls::ClientConfig> {
+fn build_client_config(
+    store: rustls::RootCertStore,
+    http1_only: bool,
+) -> Option<rustls::ClientConfig> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
@@ -161,7 +204,11 @@ fn build_client_config(store: rustls::RootCertStore) -> Option<rustls::ClientCon
         .ok()?
         .with_root_certificates(store)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls.alpn_protocols = if http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
     Some(tls)
 }
 
@@ -223,22 +270,114 @@ mod tests {
     #[test]
     fn preconfigured_client_config_preserves_tls_defaults_and_builds_clients() {
         super::install_default();
-        let tls1 = super::cached_tls_config().expect("expected cached ClientConfig on Linux");
-        let tls2 = super::cached_tls_config().expect("expected second cached ClientConfig");
+        let tls_h2 =
+            super::cached_tls_config(false).expect("expected cached ClientConfig on Linux");
+        let tls_h1 = super::cached_tls_config(true).expect("expected HTTP/1.1 ClientConfig");
 
-        assert!(tls1.enable_sni);
-        assert_eq!(tls1.alpn_protocols, vec![b"http/1.1".to_vec()]);
-        assert!(tls2.enable_sni);
-        assert_eq!(tls2.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert!(tls_h2.enable_sni);
+        assert_eq!(
+            tls_h2.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert!(tls_h1.enable_sni);
+        assert_eq!(tls_h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
 
-        // Both http_client() and custom builders using system_roots() build cleanly.
-        let _c1 = super::http_client().build().expect("http_client builds");
+        // Both http_client_for() modes and custom builders using system_roots() build cleanly.
+        let _c1 = super::http_client_for(false)
+            .build()
+            .expect("h2 client builds");
+        let _c1_only = super::http_client_for(true)
+            .build()
+            .expect("h1 client builds");
         let roots = super::system_roots().expect("system_roots available");
         assert!(!roots.is_empty());
         let _c2 = reqwest::Client::builder()
             .tls_certs_only(roots)
             .build()
             .expect("custom tls_certs_only client builds");
+    }
+
+    #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+    #[test]
+    fn handshake_negotiates_h2_and_falls_back_to_http1() {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+
+        super::install_default();
+        let mut authority = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let authority_key = rcgen::KeyPair::generate().expect("CA key");
+        let root = authority.self_signed(&authority_key).expect("CA cert");
+        let issuer = rcgen::Issuer::new(authority, authority_key);
+        let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .expect("leaf params")
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf cert");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root.der().clone()).expect("root added");
+        let h2_client = std::sync::Arc::new(
+            super::build_client_config(roots.clone(), false).expect("client config"),
+        );
+        let h1_client =
+            std::sync::Arc::new(super::build_client_config(roots, true).expect("h1 client config"));
+
+        for (client_config, offered, negotiated) in [
+            (
+                h2_client.clone(),
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                b"h2".as_slice(),
+            ),
+            (
+                h2_client,
+                vec![b"http/1.1".to_vec()],
+                b"http/1.1".as_slice(),
+            ),
+            (
+                h1_client,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                b"http/1.1".as_slice(),
+            ),
+        ] {
+            let mut server_config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+                )
+                .expect("server config");
+            server_config.alpn_protocols = offered;
+            let mut server = rustls::Connection::Server(
+                rustls::ServerConnection::new(std::sync::Arc::new(server_config))
+                    .expect("server connection"),
+            );
+            let mut client = rustls::Connection::Client(
+                rustls::ClientConnection::new(
+                    client_config,
+                    ServerName::try_from("localhost").expect("server name"),
+                )
+                .expect("client connection"),
+            );
+            while client.is_handshaking() || server.is_handshaking() {
+                pump(&mut client, &mut server);
+                pump(&mut server, &mut client);
+            }
+            assert_eq!(client.alpn_protocol(), Some(negotiated));
+            assert_eq!(server.alpn_protocol(), Some(negotiated));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+    fn pump(from: &mut rustls::Connection, to: &mut rustls::Connection) {
+        let mut bytes = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut bytes).expect("write TLS");
+        }
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            to.read_tls(&mut rest).expect("read TLS");
+            to.process_new_packets().expect("process TLS");
+        }
     }
 
     #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
@@ -279,6 +418,6 @@ mod tests {
         assert_eq!(store.len(), valid.len());
         assert!(!valid.is_empty());
         super::install_default();
-        assert!(super::build_client_config(store).is_some());
+        assert!(super::build_client_config(store, false).is_some());
     }
 }

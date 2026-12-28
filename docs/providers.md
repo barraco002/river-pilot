@@ -529,6 +529,8 @@ server's own message, which says what to do.
 
 ## Model gateway outages
 
+Behind a proxy that advertises HTTP/2 over ALPN but breaks HTTP/2 streams, set `http1Only = true` in `http.toml` beside `config.toml` to force HTTP/1.1 for that daemon (off by default; model requests apply live on reload, while sign-in and other long-lived clients apply on restart).
+
 A request the model never got, or that the service turned away before any
 answer, rides out an outage: DNS, a refused or timed-out connect, a TLS
 handshake, an HTTP 408, and an HTTP 503 the service sends before any answer

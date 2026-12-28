@@ -1018,6 +1018,8 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-row-wrap {
+  position: relative;
+  isolation: isolate;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1048,6 +1050,14 @@ button.thread-prs-other-thread:hover {
   border-radius: 6px;
   cursor: pointer;
   min-width: 0;
+}
+
+/* Extend the option through the highlighted padding, behind the text and action buttons. */
+.thread-prs-row::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
 }
 
 .thread-prs-ico {
@@ -1178,6 +1188,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-row-acts {
+  pointer-events: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -1193,6 +1204,7 @@ button.thread-prs-other-thread:hover {
 }
 
 .thread-prs-mini {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;

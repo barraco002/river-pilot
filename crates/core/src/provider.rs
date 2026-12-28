@@ -1,10 +1,8 @@
 //! Providers, where models run and how River Pilot talks to them, and the presets
 //! that create them. A model is a provider and the model id that provider
 //! serves, written `<provider>/<model>`; nothing is inferred from a model's
-//! name. One deliberate exception: which models Tab suggestions offer
-//! (`crate::next_message::fast_model`) is decided by name, the fast model
-//! families the maintainer chose; a stale or unknown name is simply not
-//! offered.
+//! name. One deliberate exception: Tab suggestions recommend fast model
+//! families by name (`crate::next_message::fast_model`).
 //!
 //! A preset is data: one file in `presets/` naming the providers it creates
 //! and how the user connects them (a key, a sign-in, nothing for a local
@@ -827,8 +825,9 @@ pub struct Billing {
     pub min_client_version_header: String,
 }
 
-/// Hosted team directory endpoint exposed by a sign-in preset's service
-/// (`crate::team_sharing`). Opt-in only; never contacted until enabled.
+/// Team sharing service endpoint exposed by a sign-in preset's service
+/// (`crate::team_sharing`). Nothing is registered or shared until enabled;
+/// opening Settings in a downstream build checks whether the account can use it.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PresetTeam {

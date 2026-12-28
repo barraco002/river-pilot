@@ -7559,6 +7559,7 @@ async fn shared_account_backoff_coordinates_across_clients_and_isolates_sign_in_
     // Put the signed-in account into a short busy window; a RoutedClient
     // hitting it must wait out the shared gate and emit provider + Account scope.
     let _ = shared.record_rate_limit(
+        "gpt-fixture",
         0,
         Some(Duration::from_millis(120)),
         Duration::from_millis(20),
@@ -7647,6 +7648,7 @@ async fn shared_account_backoff_coordinates_across_clients_and_isolates_sign_in_
     let model = all.hosted_model();
     turn(&client, &model).await.unwrap();
     let _ = shared.record_rate_limit(
+        "gpt-fixture",
         0,
         Some(Duration::from_millis(350)),
         Duration::from_millis(10),
@@ -9021,11 +9023,11 @@ async fn explicit_epoch_recovered_refusal_does_not_publish_late_card() {
 
     // 2. Before Request A reaches `show_status_notice_for_epoch`, Request B starts
     //    in the new backoff generation and succeeds, clearing the refusal.
-    let gen_after_refusal = match backoff.before_attempt() {
+    let gen_after_refusal = match backoff.before_attempt("m") {
         river_pilot_harness::responses::Gate::Proceed { generation } => generation,
         other => panic!("expected Gate::Proceed after refusal, got {other:?}"),
     };
-    backoff.record_success(gen_after_refusal);
+    backoff.record_success("m", gen_after_refusal);
     assert!(!backoff.has_unrecovered_refusal());
     assert!(!backoff.is_refusal_current(refusal_gen_a));
 
@@ -9099,7 +9101,7 @@ async fn explicit_epoch_recovered_refusal_does_not_publish_late_card() {
             ..crate::errors::Notice::new("Your Hosted account is blocked", "Newer blocked.")
         },
     );
-    let cached_pause_gen = match backoff.before_attempt() {
+    let cached_pause_gen = match backoff.before_attempt("m") {
         river_pilot_harness::responses::Gate::Paused {
             refusal_generation, ..
         } => refusal_generation,
@@ -9125,7 +9127,7 @@ async fn explicit_epoch_recovered_refusal_does_not_publish_late_card() {
     );
 
     // 6. Subsequent recovery clears the active card cleanly.
-    backoff.record_success(gen_after_refusal + 2);
+    backoff.record_success("m", gen_after_refusal + 2);
     withdraw_status_notice_for_epoch(&core, &scope_key, epoch, &notice_tag, &backoff);
     assert!(core.state.notices.lock().is_empty());
 }

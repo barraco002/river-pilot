@@ -35,6 +35,7 @@ after a rollback.
 | `web-links.toml` | Whether a web link you open goes to your default browser instead of a browser tab ([Web links](#web-links)) |
 | `review-effort.toml` | The reasoning effort of reviewer threads ([Reviewer threads](agents.md#the-reviewer-model)) |
 | `memory.toml`, `memory-agent.toml` | Agent memory ([Memory](memory.md)) |
+| `http.toml` | Set `http1Only = true` to force HTTP/1.1 behind a proxy that breaks HTTP/2 ([Providers](providers.md#model-gateway-outages)) |
 | `themes/` | Your own themes, read on the machine the window runs on ([Appearance](appearance.md#your-own-theme)) |
 | `AGENTS.md` | Global instructions every thread reads |
 | `skills/` | Your own agent skills, one folder with a `SKILL.md` each. A skill here shadows one of the same name in `~/.agents/skills`, then `~/.claude/skills`; a skill reached twice through symlinks is listed once |

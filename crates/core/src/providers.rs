@@ -3122,6 +3122,7 @@ struct CachedClient {
     epoch: u64,
     provider_name: String,
     backoff: Arc<SharedBackoff>,
+    http1_only_state: u64,
     client: Arc<dyn ResponsesClient>,
 }
 
@@ -3336,6 +3337,7 @@ impl RoutedClient {
             .and_then(|id| state.catalog.accounts.get(id));
         let observation_epoch = raw_session.as_ref().map_or(0, |s| s.observation_epoch());
         let provider_name = self.group_name(&route.provider);
+        let http1_only_state = rustls_provider::http1_only_state();
         {
             let cached = self.cached.lock();
             if let Some(entry) = cached.as_ref()
@@ -3349,6 +3351,7 @@ impl RoutedClient {
                 && entry.scope_key == scope_key
                 && entry.epoch == epoch
                 && Arc::ptr_eq(&entry.backoff, &backoff)
+                && entry.http1_only_state == http1_only_state
                 && entry.provider_name == provider_name
             {
                 return Ok(ResolvedClient {
@@ -3376,7 +3379,9 @@ impl RoutedClient {
         )?;
         {
             let mut cached = self.cached.lock();
-            if state.catalog.current_epoch(&scope_key) == epoch {
+            if state.catalog.current_epoch(&scope_key) == epoch
+                && rustls_provider::http1_only_state() == http1_only_state
+            {
                 *cached = Some(CachedClient {
                     route: route.clone(),
                     retry,
@@ -3389,6 +3394,7 @@ impl RoutedClient {
                     epoch,
                     provider_name,
                     backoff: backoff.clone(),
+                    http1_only_state,
                     client: client.clone(),
                 });
             }

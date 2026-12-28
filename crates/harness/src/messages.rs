@@ -31,8 +31,8 @@ use crate::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
         SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent,
-        StreamPhase, Usage, format_http_error, http_client_awaiting_headers, parse_frame,
-        quota_error, read_http_error, retry_after, with_retries_with,
+        StreamPhase, Usage, format_http_error, parse_frame, quota_error, read_http_error,
+        retry_after, with_retries_with,
     },
 };
 
@@ -856,7 +856,6 @@ fn image_blocks(body: &Value) -> usize {
 pub struct MessagesClient {
     authorizer: Authorizer,
     dialect: Dialect,
-    http: reqwest::Client,
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
     /// Set once a request was too large to send in time and went through
@@ -872,7 +871,6 @@ impl MessagesClient {
         Ok(Self {
             authorizer: Authorizer::new(endpoint)?,
             dialect: Dialect::default(),
-            http: http_client_awaiting_headers()?,
             retry,
             headers: reqwest::header::HeaderMap::from_iter([(
                 reqwest::header::HeaderName::from_static("anthropic-beta"),
@@ -991,9 +989,8 @@ impl MessagesClient {
             }
         };
         let started = Instant::now();
-        let build = || {
-            let request = self
-                .http
+        let build = |http: &reqwest::Client| {
+            let request = http
                 .post(&url)
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .headers(self.headers.clone());
@@ -1123,9 +1120,8 @@ impl MessagesClient {
     pub async fn models(&self) -> Result<Vec<ModelEntry>> {
         let url = self.endpoint().url("models?limit=1000");
         let betas = self.dialect.betas.join(",");
-        crate::auth::list_models(&self.authorizer, &url, || {
-            let request = self
-                .http
+        crate::auth::list_models(&self.authorizer, &url, |http| {
+            let request = http
                 .get(&url)
                 .header("anthropic-version", ANTHROPIC_VERSION);
             if betas.is_empty() {
@@ -1169,9 +1165,10 @@ impl MessagesClient {
         mut byte_budget: Option<usize>,
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let SentResponse { response, sent_at } = self
+        let sent = self
             .send(body, stalled, byte_budget.is_some(), resends)
             .await?;
+        let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
@@ -1471,7 +1468,7 @@ impl MessagesClient {
                             Some("rate_limit_error") => RequestError::RateLimited {
                                 message,
                                 after: None,
-                                scope: BusyScope::Account,
+                                scope: BusyScope::Model,
                             },
                             Some("api_error") => retryable(message),
                             _ => RequestError::Terminal(message),

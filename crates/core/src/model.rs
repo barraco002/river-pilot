@@ -500,6 +500,8 @@ pub struct ThreadRetry {
     pub rate_limited_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -519,6 +521,7 @@ where
     let raw: Option<String> = Option::deserialize(deserializer)?;
     Ok(raw.and_then(|value| match value.as_str() {
         "account" => Some(river_pilot_harness::BusyScope::Account),
+        "model" => Some(river_pilot_harness::BusyScope::Model),
         "service" => Some(river_pilot_harness::BusyScope::Service),
         _ => None,
     }))

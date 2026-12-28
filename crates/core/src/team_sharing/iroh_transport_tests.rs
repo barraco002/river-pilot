@@ -1391,6 +1391,7 @@ async fn hosted_opt_in_signin_and_signout_toggle_team_iroh_endpoint() -> Result<
                 share_set_version: 0,
                 applied_version: 0,
                 last_error: None,
+                ..Default::default()
             }
         }
         fn list_peers<'a>(
@@ -12864,10 +12865,7 @@ async fn periodic_reconcile_fake_clock_refresh_revocation_fair_flush_backoff_and
                         label: "test".into(),
                         enabled: false,
                         available: false,
-                        last_sync_ms: None,
-                        share_set_version: 0,
-                        applied_version: 0,
-                        last_error: None,
+                        ..Default::default()
                     });
                 }
                 st.seen_relays.lock().push(super::current_team_relays());
@@ -12895,7 +12893,7 @@ async fn periodic_reconcile_fake_clock_refresh_revocation_fair_flush_backoff_and
                     last_sync_ms: Some(chrono::Utc::now().timestamp_millis()),
                     share_set_version: ver,
                     applied_version: ver,
-                    last_error: None,
+                    ..Default::default()
                 })
             })
         }
@@ -13416,7 +13414,7 @@ async fn host_clear_offline_erasure_rollback_fence_both_ways_and_sharing_enabled
                     last_sync_ms: Some(chrono::Utc::now().timestamp_millis()),
                     share_set_version: 10,
                     applied_version: 10,
-                    last_error: None,
+                    ..Default::default()
                 })
             })
         }

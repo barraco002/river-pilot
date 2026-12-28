@@ -448,6 +448,15 @@ describe('ThreadPrsPane', () => {
     expect(container.querySelector('[role="option"]')?.getAttribute('data-pr-url')).toBe(
       'https://github.com/acme/app/pull/412',
     );
+
+    const closedSeg = [...container.querySelectorAll<HTMLButtonElement>('.thread-prs-seg')].find(
+      (b) => b.textContent?.startsWith('Closed'),
+    )!;
+    await act(async () => closedSeg.click());
+    expect(container.querySelector('[role="option"]')).toBeNull();
+    expect(closedSeg.closest('.thread-prs-inspector:empty + .thread-prs-browse')).not.toBeNull();
+    await act(async () => mergedSeg.click());
+    expect(container.querySelector('.thread-prs-inspector')?.textContent).toContain('#412');
   });
 
   it('keeps hydration errors out of raw UI text and preserves pending limit increases while a read is in flight', async () => {
@@ -517,7 +526,9 @@ describe('ThreadPrsPane', () => {
     // Raw stderr/stack string must NEVER render in the UI, and transient failure collapses quietly.
     expect(container.textContent).not.toContain('SECRET_INTERNAL_STDERR_STACK');
     expect(container.textContent).toContain('1 unavailable right now');
-    expect(container.querySelector('.thread-prs-inspector')).toBeNull();
+    expect(container.querySelector('.thread-prs-inspector:empty')?.getAttribute('aria-hidden')).toBe(
+      'true',
+    );
   });
 
   it('refills the page when notPr hydration empties the first page and keeps pagination/refresh visible while hasMore is true', async () => {

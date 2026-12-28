@@ -133,8 +133,9 @@ portalUrl = "https://services.river.ai/billing/v1/portal"
 product = "river_pilot"
 minClientVersionHeader = "X-River-Min-Client-Version"
 
-# Hosted team directory endpoints for signed-in accounts (explicit opt-in via
-# team-sharing.toml; never contacted until enabled).
+# Team sharing service endpoints for signed-in accounts (explicit opt-in via
+# team-sharing.toml; nothing is registered or shared until enabled, and opening
+# Settings in an Internal build checks whether the account can use it).
 [team]
 baseUrl = "https://services.river.ai/river-pilot/v1/team"
 

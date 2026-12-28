@@ -75,15 +75,20 @@ choice.
 **Enable Tab completion** in **Settings → Agent → Model** is on by default on
 this device (and can be turned off per device), while no suggestion model is
 configured by default—nothing is read or sent until you choose a **Tab
-completion model**: the fast models (GPT `-mini`, `-nano` and `-luna`;
-Gemini 3 and later `flash`, `flash-lite` and `hydrogen`; Claude Haiku) of
-your configured providers that can serve them. A Chat Completions provider
+completion model**. Search by model or provider. Recommended fast models
+(GPT `-mini`, `-nano` and `-luna`; Gemini 3 and later `flash`, `flash-lite`
+and `hydrogen`; Claude Haiku) come first. Other compatible models may be
+slower or cost more, including for background suggestions. A Chat Completions provider
 is not offered, nor a sign-in that cannot be tied to one account for a
 request. The choice is kept in `next-message.toml` beside `config.toml`:
 
 ```toml
 model = "openai/gpt-5.4-mini"
 ```
+
+Choose other models in Settings. Their saved references begin with
+`compatible:` so older builds leave them off. Existing hand edits outside
+the original fast families stay off until you select a model.
 
 A thread gets suggestions only when its own model is on that same
 provider, so its content goes nowhere it does not already go. For a chat

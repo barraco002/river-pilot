@@ -63,6 +63,7 @@ pub const PEER_METHODS: &[&str] = &[
     "team.metrics",
     "team.directory.status",
     "team.directory.sync",
+    "team.directory.set_enabled",
 ];
 pub fn is_rpc_method(m: &str) -> bool {
     METHODS.contains(&m) || PEER_METHODS.contains(&m)
@@ -1370,7 +1371,26 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
         "team.metrics" => Ok(json!({
             "metrics": shared_metrics(&c.state.root).snapshot(),
         })),
-        "team.directory.status" => {
+        "team.directory.status" | "team.directory.set_enabled" => {
+            if m == "team.directory.set_enabled" {
+                let enabled = p["enabled"].as_bool().context("enabled")?;
+                ensure!(
+                    !is_team_clearing(&c.state.root),
+                    "Team sharing is clearing local history"
+                );
+                let core = c.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::config::set_hosted_directory_enabled(&core, enabled)
+                })
+                .await
+                .context("saving team sharing setting")??;
+                let ver = ro(c, |d| d.share_set_version())?.unwrap_or(0);
+                let _ = c.emit(EVENT, json!({"shareSetVersion": ver}));
+            } else if p["checkEligibility"].as_bool().unwrap_or(false) {
+                for d in directories() {
+                    let _ = d.check_eligibility(c).await;
+                }
+            }
             let dirs: Vec<_> = directories().into_iter().map(|d| d.status(c)).collect();
             Ok(json!({
                 "hostedDirectoryEnabled": c.state.config.lock().team_sharing.hosted_directory_enabled,

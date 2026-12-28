@@ -4,8 +4,8 @@ use std::{
     hash::BuildHasher,
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -187,13 +187,18 @@ impl ChatCapabilities {
 }
 
 impl Request {
-    pub(crate) fn preview(model: &str, instructions: &str, input: String) -> Self {
+    pub(crate) fn preview(
+        model: &str,
+        instructions: &str,
+        input: String,
+        effort: Option<&str>,
+    ) -> Self {
         Self {
             model: model.into(),
             instructions: instructions.into(),
             input: vec![Item::user_text(input)],
             tools: vec![],
-            effort: Some("low".into()),
+            effort: effort.map(str::to_owned),
             thread: None,
             tools_read_only: true,
             force_tools_none: true,
@@ -903,8 +908,10 @@ pub struct Retry {
     pub rate_limited_since: Option<SystemTime>,
     /// Display name of the provider being retried, when known.
     pub provider: Option<String>,
-    /// Whether a rate limit or busy wait is scoped to this account or the
-    /// service.
+    /// Model being retried, when known.
+    pub model: Option<String>,
+    /// Whether a rate limit or busy wait is scoped to this account, one model,
+    /// or the service.
     pub busy_scope: Option<BusyScope>,
 }
 
@@ -1154,10 +1161,10 @@ pub fn service_error(
     Some(if !retryable {
         RequestError::Terminal(message)
     } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let scope = if code == "capacity_busy" {
-            BusyScope::Service
-        } else {
-            BusyScope::Account
+        let scope = match code {
+            "capacity_busy" => BusyScope::Service,
+            "rate_limited" | "account_rate_limit_exceeded" => BusyScope::Account,
+            _ => BusyScope::Model,
         };
         RequestError::RateLimited {
             message,
@@ -1231,11 +1238,20 @@ impl RequestError {
                 );
                 Self::ContextLimit(REQUEST_TOO_LARGE_MESSAGE.to_owned())
             }
-            429 => Self::RateLimited {
-                message,
-                after,
-                scope: BusyScope::Account,
-            },
+            429 => {
+                let account = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .is_some_and(|v| v["error"]["code"] == "account_rate_limit_exceeded");
+                Self::RateLimited {
+                    message,
+                    after,
+                    scope: if account {
+                        BusyScope::Account
+                    } else {
+                        BusyScope::Model
+                    },
+                }
+            }
             529 => Self::RateLimited {
                 message,
                 after,
@@ -1458,9 +1474,10 @@ where
     with_retries_with(policy, sink, None, None, "", |_| attempt()).await
 }
 
-/// Like [`with_retries`], coordinating backoff and pause suppression through a
-/// shared per-account [`SharedBackoff`] gate, and outages of `model` through
-/// its wait there, and annotating retry status updates with `provider_name`.
+/// Like [`with_retries`], coordinating pause suppression through a shared
+/// per-account [`SharedBackoff`] gate, and rate limits and outages of `model`
+/// through its waits there, and annotating retry status updates with
+/// `provider_name`.
 pub async fn with_retries_with<T, F, Fut>(
     policy: &RetryPolicy,
     sink: Option<&EventSink>,
@@ -1486,6 +1503,9 @@ where
     let mut index = 0;
     let provider = provider_name
         .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let model_name = Some(model.trim())
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
     let since = |started: Instant| clock::now().saturating_duration_since(started);
@@ -1575,6 +1595,7 @@ where
                     unreachable_since: Some(outage.since),
                     rate_limited_since: None,
                     provider: provider.clone(),
+                    model: model_name.clone(),
                     busy_scope: None,
                 };
                 send_retry(sink, retry, false).await;
@@ -1615,6 +1636,7 @@ where
                     unreachable_since: None,
                     rate_limited_since: Some(limit.since),
                     provider: provider.clone(),
+                    model: model_name.clone(),
                     busy_scope: Some(scope),
                 };
                 send_retry(sink, retry, false).await;
@@ -1639,7 +1661,7 @@ where
         {
             Ok(value) => {
                 if let Some(backoff) = backoff {
-                    backoff.record_success(generation);
+                    backoff.record_success(model, generation);
                     backoff.record_answer(model, generation);
                 }
                 break Ok(value);
@@ -1746,6 +1768,7 @@ where
                     unreachable_since: Some(outage.since),
                     rate_limited_since: None,
                     provider: provider.clone(),
+                    model: model_name.clone(),
                     busy_scope: None,
                 };
                 (message, wait, retry)
@@ -1785,6 +1808,7 @@ where
                 }
                 let (wait, since) = match backoff {
                     Some(backoff) => match backoff.record_rate_limit(
+                        model,
                         generation,
                         after,
                         policy.base_delay,
@@ -1819,6 +1843,7 @@ where
                     unreachable_since: None,
                     rate_limited_since: Some(since),
                     provider: provider.clone(),
+                    model: model_name.clone(),
                     busy_scope: Some(scope),
                 };
                 (message, wait, retry)
@@ -1855,6 +1880,7 @@ where
                     unreachable_since: None,
                     rate_limited_since: None,
                     provider: provider.clone(),
+                    model: model_name.clone(),
                     busy_scope: None,
                 };
                 (message, wait, retry)
@@ -2442,7 +2468,6 @@ impl HeaderPolicy {
 pub struct HttpClient {
     authorizer: Authorizer,
     dialect: Dialect,
-    http: reqwest::Client,
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
     breakpoints_rejected: AtomicBool,
@@ -2450,27 +2475,96 @@ pub struct HttpClient {
     provider_name: Option<String>,
 }
 
-/// The HTTP client every wire client sends through: no redirects, which
-/// would carry credentials elsewhere, and reads bounded by the idle timeout.
-pub(crate) fn http_client(retry: &RetryPolicy) -> Result<reqwest::Client> {
-    Ok(http_client_builder()
-        .read_timeout(retry.idle_timeout)
-        .build()?)
+/// How many clients the wire clients share, each holding one HTTP/2
+/// connection per host. A server allows a bounded number of concurrent
+/// streams on a connection (commonly 100), and a request past that waits
+/// for a stream to end rather than opening another connection.
+pub const SHARED_CLIENTS: usize = 8;
+
+/// Decrements its slot's in-flight count on every exit path (completion, error,
+/// timeout, dropped future, or panic unwind).
+struct InFlight(&'static AtomicUsize);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
-/// `http_client` without the read timeout, for a provider that sends no
-/// response headers until the model starts answering: the caller bounds
-/// that wait with `first_byte_timeout`, and each silence in the stream with
-/// `idle_timeout`.
-pub(crate) fn http_client_awaiting_headers() -> Result<reqwest::Client> {
-    Ok(http_client_builder().build()?)
+/// Holds an active request's slot on one of the shared HTTP clients until the
+/// request and its response body finish, error, time out, cancel, or unwind.
+#[must_use]
+pub(crate) struct ClientLease {
+    pub(crate) client: reqwest::Client,
+    _in_flight: Option<InFlight>,
 }
 
-fn http_client_builder() -> reqwest::ClientBuilder {
-    rustls_provider::http_client()
+impl ClientLease {
+    pub(crate) fn fixed(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            _in_flight: None,
+        }
+    }
+}
+
+static SHARED_IN_FLIGHT: [[AtomicUsize; SHARED_CLIENTS]; 2] =
+    [const { [const { AtomicUsize::new(0) }; SHARED_CLIENTS] }; 2];
+
+/// Current in-flight request count per shared client slot for the active HTTP mode.
+pub fn shared_in_flight() -> [usize; SHARED_CLIENTS] {
+    let counts = &SHARED_IN_FLIGHT[usize::from(rustls_provider::http1_only())];
+    std::array::from_fn(|idx| counts[idx].load(Ordering::Acquire))
+}
+
+/// Checks out the least-busy shared client for one request (including response
+/// body streaming). Scanning from slot 0 keeps a single-agent user on one warm
+/// connection while spreading concurrent requests evenly across all 8 clients.
+pub(crate) fn checkout_shared_client() -> Result<ClientLease> {
+    static CLIENTS: [[OnceLock<reqwest::Client>; SHARED_CLIENTS]; 2] =
+        [const { [const { OnceLock::new() }; SHARED_CLIENTS] }; 2];
+    static PICK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let http1_only = rustls_provider::http1_only();
+    let mode = usize::from(http1_only);
+    let counts = &SHARED_IN_FLIGHT[mode];
+    let guard = {
+        let _pick = PICK.lock();
+        let best = (0..SHARED_CLIENTS)
+            .min_by_key(|&idx| counts[idx].load(Ordering::Acquire))
+            .unwrap_or(0);
+        counts[best].fetch_add(1, Ordering::AcqRel);
+        (best, InFlight(&counts[best]))
+    };
+    let slot = &CLIENTS[mode][guard.0];
+    let client = match slot.get() {
+        Some(client) => client.clone(),
+        None => {
+            let built = http_client_builder_for(http1_only).build()?;
+            slot.get_or_init(|| built).clone()
+        }
+    };
+    Ok(ClientLease {
+        client,
+        _in_flight: Some(guard.1),
+    })
+}
+
+/// HTTP/2 pings run only while a stream is open: they find a connection a
+/// NAT or load balancer dropped without a word, which would otherwise hold
+/// every stream on it until each one's `idle_timeout`.
+fn http_client_builder_for(http1_only: bool) -> reqwest::ClientBuilder {
+    let builder = rustls_provider::http_client_for(http1_only)
         .user_agent(crate::build::user_agent())
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(20));
+    if http1_only {
+        builder
+    } else {
+        builder
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(20))
+            .http2_keep_alive_while_idle(false)
+    }
 }
 
 impl HttpClient {
@@ -2478,7 +2572,6 @@ impl HttpClient {
         Ok(Self {
             authorizer: Authorizer::new(endpoint)?,
             dialect: Dialect::default(),
-            http: http_client_awaiting_headers()?,
             retry,
             headers: reqwest::header::HeaderMap::new(),
             breakpoints_rejected: AtomicBool::new(false),
@@ -2550,8 +2643,8 @@ impl HttpClient {
             .as_str()
             .map(|key| self.authorizer.conversation_headers(key))
             .unwrap_or_default();
-        let build = || {
-            let mut request = self.http.post(&url).headers(self.headers.clone());
+        let build = |http: &reqwest::Client| {
+            let mut request = http.post(&url).headers(self.headers.clone());
             for (name, value) in &conversation {
                 request = request.header(name, value);
             }
@@ -2643,9 +2736,10 @@ impl HttpClient {
         mut byte_budget: Option<usize>,
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let SentResponse { response, sent_at } = self
+        let sent = self
             .send("responses", body, byte_budget.is_some(), resends)
             .await?;
+        let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
@@ -2818,12 +2912,10 @@ impl HttpClient {
         model: &str,
         instructions: &str,
         input: String,
+        effort: Option<&str>,
     ) -> Result<Option<String>> {
-        let mut request = Request::preview(model, instructions, input);
-        let reasoning = supports_reasoning_effort(model);
-        if !reasoning {
-            request.effort = None;
-        }
+        let effort = effort.filter(|_| supports_reasoning_effort(model));
+        let request = Request::preview(model, instructions, input, effort);
         let mut body = request.body_for(&self.dialect);
         // Previews have no follow-up turn that could use a reasoning summary or encrypted state.
         body["include"] = json!([]);
@@ -2833,8 +2925,8 @@ impl HttpClient {
         if let Some(body) = body.as_object_mut() {
             body.remove("prompt_cache_key");
         }
-        if reasoning {
-            body["reasoning"] = json!({"effort":"low"});
+        if let Some(effort) = effort {
+            body["reasoning"] = json!({"effort":effort});
         }
         // A ChatGPT seat takes no output-token cap; the stream budget bounds it.
         let seat = matches!(&self.endpoint().credential, Credential::Session(account) if account == "chatgpt");
@@ -2853,7 +2945,7 @@ impl HttpClient {
     /// The models `GET <base>/models` lists.
     pub async fn models(&self) -> Result<Vec<ModelEntry>> {
         let url = self.endpoint().url("models");
-        crate::auth::list_models(&self.authorizer, &url, || self.http.get(&url)).await
+        crate::auth::list_models(&self.authorizer, &url, |http| http.get(&url)).await
     }
 }
 
@@ -3090,15 +3182,17 @@ fn stream_failure(event: &Value, message: String) -> RequestError {
             after: None,
             scope: BusyScope::Service,
         }
-    } else if any(&[
-        "rate_limit_error",
-        "rate_limit_exceeded",
-        "account_rate_limit_exceeded",
-    ]) {
+    } else if any(&["account_rate_limit_exceeded"]) {
         RequestError::RateLimited {
             message,
             after: None,
             scope: BusyScope::Account,
+        }
+    } else if any(&["rate_limit_error", "rate_limit_exceeded"]) {
+        RequestError::RateLimited {
+            message,
+            after: None,
+            scope: BusyScope::Model,
         }
     } else if any(&[
         "server_error",
@@ -3470,6 +3564,63 @@ mod tests {
         assert!(matches!(classified, RequestError::Unreachable { .. }));
     }
 
+    /// Wire clients made for many threads share pooled connections: one
+    /// request from each of `8 * SHARED_CLIENTS` of them, one after another,
+    /// reaches the server over far fewer connections than one each.
+    #[tokio::test]
+    async fn wire_clients_share_pooled_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 4096];
+                    loop {
+                        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            match socket.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(count) => request.extend_from_slice(&buffer[..count]),
+                            }
+                        }
+                        request.clear();
+                        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if socket.write_all(response).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let instances = 8 * SHARED_CLIENTS;
+        for _ in 0..instances {
+            let endpoint = Endpoint {
+                base_url: format!("http://{address}/v1"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("key".into()),
+            };
+            let client = HttpClient::new(endpoint, RetryPolicy::default()).unwrap();
+            let lease = client.authorizer.checkout().unwrap();
+            let response = lease
+                .client
+                .get(format!("http://{address}/v1/models"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), "ok");
+        }
+        let connections = accepted.load(Ordering::SeqCst);
+        assert!(
+            connections < instances / 2,
+            "{instances} wire clients opened {connections} connections"
+        );
+        server.abort();
+    }
+
     /// An endpoint that is down for `down`: until then its name does not
     /// resolve, so every request fails before it connects, as one to a host
     /// that is down does. Once up it serves one completed response per
@@ -3545,13 +3696,14 @@ mod tests {
         /// outage server's name as the outage does.
         fn client(self: &Arc<Self>, endpoint: Endpoint, retry: RetryPolicy) -> HttpClient {
             let mut client = HttpClient::new(endpoint, retry.clone()).unwrap();
-            client.http = reqwest::Client::builder()
+            let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .read_timeout(retry.idle_timeout)
                 .dns_resolver(self.clone())
                 .build()
                 .unwrap();
+            client.authorizer = client.authorizer.with_http_client(http);
             client
         }
     }

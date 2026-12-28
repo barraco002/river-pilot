@@ -15,7 +15,7 @@ import { decodePng } from './png.mjs';
 // The window with no thread open has a message box too; this is the open thread's.
 const message = () => $('.composer:not(.new-thread-bar) [aria-label="Message"]');
 const toggle = 'input[aria-label="Enable Tab completion"]';
-const modelSelect = 'select[data-search="nextMessage.model"]';
+const modelSelect = 'button[data-search="nextMessage.model"]';
 const preview = 'button[aria-label="Insert suggestion"]';
 // The one fast model of the fixture providers: OpenAI's listing has it,
 // the thread's own model is OpenAI's too.
@@ -23,7 +23,9 @@ const MODEL = 'openai/gpt-5.5-mini';
 const PROMPT = 'tab-to-draft fixture';
 
 async function previewRequests() {
-  return (await fetch(new URL('/test/next-message', process.env.RIVER_PILOT_TEST_MODEL_URL))).json();
+  return (
+    await fetch(new URL('/test/next-message', process.env.RIVER_PILOT_TEST_MODEL_URL))
+  ).json();
 }
 
 const setting = () => join(process.env.RIVER_PILOT_CONFIG_DIR, 'next-message.toml');
@@ -68,23 +70,11 @@ async function previewText() {
 }
 
 async function selectModel(model) {
-  // Embedded WebDriver's option.click() doesn't change a WebKit select.
-  await browser.waitUntil(
-    () =>
-      browser.execute(
-        (selector, model) => {
-          const select = document.querySelector(selector);
-          if (!select || ![...select.options].some((option) => option.value === model))
-            return false;
-          select.value = model;
-          select.dispatchEvent(new Event('change', { bubbles: true }));
-          return true;
-        },
-        modelSelect,
-        model,
-      ),
-    { timeoutMsg: `Settings must offer ${model}` },
-  );
+  await $(modelSelect).click();
+  const option = $(`.completion-options [data-value="${model}"]`);
+  await option.waitForDisplayed();
+  await option.click();
+  await $('.completion-options').waitForExist({ reverse: true });
 }
 
 /** At a narrow width the suggestion wraps inside the box, clear of the Tab hint. */
@@ -186,7 +176,7 @@ describe('Tab suggestions', () => {
   it('has Enable Tab completion on by default, yet sends nothing without a chosen model', async () => {
     await openModels();
     assert.equal(await $(toggle).isSelected(), true);
-    assert.equal(await $(modelSelect).getValue(), '');
+    assert.equal(await $(modelSelect).getAttribute('value'), '');
     await closeSettings();
     await send(PROMPT);
     // Settle: the thread is idle and its reply shown, the moment a window
@@ -197,22 +187,32 @@ describe('Tab suggestions', () => {
     await assert.rejects(access(setting()), { code: 'ENOENT' });
   });
 
-  it('offers only fast models of a provider that can serve them', async () => {
+  it('recommends fast models first and searches other compatible models without saving', async () => {
     await openModels();
-    await browser.waitUntil(
-      async () =>
-        (await browser.execute(
-          (selector) => document.querySelector(selector)?.options.length ?? 0,
-          modelSelect,
-        )) > 1,
-      { timeoutMsg: 'the model list never loaded' },
-    );
-    const offered = await browser.execute(
-      (selector) => [...document.querySelector(selector).options].map((option) => option.value),
-      modelSelect,
-    );
-    assert.deepEqual(offered, ['', MODEL]);
+    await $(modelSelect).click();
+    const offered = () =>
+      browser.execute(() =>
+        [...document.querySelectorAll('.completion-options [role="option"]')].map(
+          (option) => option.dataset.value,
+        ),
+      );
+    await browser.waitUntil(async () => (await offered()).length > 1, {
+      timeoutMsg: 'the model list never loaded',
+    });
+    const choices = await offered();
+    assert.deepEqual(choices.slice(0, 2), ['', MODEL]);
+    assert.ok(choices.includes('openai/gpt-5.5'));
+    assert.ok(!choices.includes('openai/whisper-1'));
+    const search = $('.completion-options input');
+    assert.ok(await search.isFocused());
+    await search.setValue('glm');
+    await browser.waitUntil(async () => (await offered()).length === 1);
+    assert.deepEqual(await offered(), ['openai/zai-org/GLM-5.3-Flash']);
+    await browser.keys('Escape');
+    await $('.completion-options').waitForExist({ reverse: true });
+    assert.equal(await $(modelSelect).getAttribute('value'), '');
     await closeSettings();
+    await assert.rejects(access(setting()), { code: 'ENOENT' });
   });
 
   it('suggests after a reply on the chosen model; Tab inserts it and nothing is sent', async () => {
@@ -273,6 +273,21 @@ describe('Tab suggestions', () => {
     await browser.keys('Backspace');
     assert.equal(await previewText(), text);
     assert.equal((await previewRequests()).length, 1);
+  });
+
+  it('saves a compatible model from search and uses its full provider-side ID', async () => {
+    await openModels();
+    await $(modelSelect).click();
+    await $('.completion-options input').setValue('openai/zai-org');
+    await browser.keys('Enter');
+    await $('.completion-options').waitForExist({ reverse: true });
+    await browser.waitUntil(async () =>
+      (await readFile(setting(), 'utf8')).includes('openai/zai-org/GLM-5.3-Flash'),
+    );
+    await closeSettings();
+    await browser.waitUntil(async () =>
+      (await previewRequests()).some((request) => request.model === 'zai-org/GLM-5.3-Flash'),
+    );
   });
 
   it('turned off again, a new reply asks nothing', async () => {

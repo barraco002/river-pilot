@@ -231,6 +231,8 @@ pub struct Config {
     /// rollback-compatible `config.toml` schema.
     #[serde(skip)]
     pub ticks: Ticks,
+    #[serde(skip)]
+    pub http: Http,
     /// Where the per-thread JSONL archive is written; empty means
     /// `<data dir>/archive`. Point it at a synced folder to back up every
     /// thread as it happens.
@@ -380,6 +382,22 @@ impl Ticks {
         config_path.with_file_name("ticks.toml")
     }
 
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+}
+
+/// HTTP transport overrides from `http.toml`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Http {
+    pub http1_only: bool,
+}
+
+impl Http {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("http.toml")
+    }
     fn load(config_path: &Path) -> Result<Self> {
         load_side_file(&Self::path(config_path))
     }
@@ -1402,8 +1420,8 @@ pub struct SharedDaemon {
 impl_side_file!(pub SharedDaemon, "shared-daemon.toml", "shared-daemon");
 
 /// The model that suggests the user's next message (Tab suggestions), from
-/// `next-message.toml` beside `config.toml`: a `<provider>/<model>`
-/// reference to a configured provider's model. Empty, the default, is off:
+/// `next-message.toml` beside `config.toml`. `selection` decodes it to a
+/// `<provider>/<model>` reference. Empty, the default, is off:
 /// nothing is read or sent for a suggestion. A reference that is not, or no
 /// longer, offered (`crate::next_message::offered`) is off too, never
 /// another model.
@@ -1414,6 +1432,36 @@ pub struct NextMessage {
 }
 
 impl_side_file!(pub NextMessage, "next-message.toml", "next-message");
+
+impl NextMessage {
+    // Older readers reject extra fields, but a ':' cannot occur in a provider
+    // id. Tag only newly selectable models inside the existing string. Older
+    // builds can read the file and safely sit out, and a change or clear from
+    // either build replaces the consent and its model together.
+    const COMPATIBLE: &str = "compatible:";
+
+    fn patch_selection(path: &Path, mut patch: Value) -> Result<()> {
+        if let Some(Value::String(model)) = patch.get_mut("model")
+            && !model.is_empty()
+            && !crate::next_message::fast_model(model)
+        {
+            model.insert_str(0, Self::COMPATIBLE);
+        }
+        Self::patch(path, patch)
+    }
+
+    fn selection(path: &Path) -> Result<Self> {
+        let mut setting = Self::load(path)?;
+        if let Some(model) = setting.model.strip_prefix(Self::COMPATIBLE) {
+            setting.model = model.to_owned();
+        } else if !crate::next_message::fast_model(&setting.model) {
+            // An old hand edit was never active. Leave the file untouched and
+            // present the picker as off so the user can explicitly choose it.
+            setting.model.clear();
+        }
+        Ok(setting)
+    }
+}
 
 /// Phones that connect straight to this daemon, with no relay
 /// (`crate::phones`), from `phones.toml`. Off by default: nothing listens
@@ -1809,6 +1857,7 @@ impl Default for Config {
             steering: Steering::default(),
             compaction: Compaction::default(),
             ticks: Ticks::default(),
+            http: Http::default(),
             archive_directory: String::new(),
             update_channel: None,
             providers: crate::provider::defaults(),
@@ -2330,6 +2379,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
     config.ticks = Ticks::load(path)?;
+    config.http = Http::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;
@@ -2353,7 +2403,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.host_access = HostAccess::load(path)?;
     config.shared_daemon = SharedDaemon::load(path)?;
     config.team_sharing = crate::team_sharing::TeamSharingConfig::load(path)?;
-    config.next_message = NextMessage::load(path)?;
+    config.next_message = NextMessage::selection(path)?;
     config.phones = Phones::load(path)?;
     config.connections = load_connections(path)?;
     config.phones_moving = connections_pending(path)?;
@@ -4462,6 +4512,7 @@ impl WatchedSettings {
                 Steering::path(path),
                 Compaction::path(path),
                 Ticks::path(path),
+                Http::path(path),
             ] {
                 if let Some(name) = file.file_name() {
                     let end = settings.follow(&folder.join(name), Some(WatchFor::Contents));
@@ -5001,10 +5052,38 @@ pub async fn patch_with(
 /// Applies `config`, read by a test before it took the lock, as a reload or
 /// a change applies what it read under it: for tests that order a save and
 /// its apply against another's.
-#[cfg(test)]
-pub(crate) fn apply_for_test(core: &Core, config: Config) -> Result<()> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn apply_for_test(core: &Core, config: Config) -> Result<()> {
     let _publish = lock_publish();
     apply_published(core, config)
+}
+
+/// Persists `hostedDirectoryEnabled` in `team-sharing.toml` and applies live.
+pub(crate) fn set_hosted_directory_enabled(core: &Core, enabled: bool) -> Result<()> {
+    let _publish = lock_publish();
+    ensure!(!is_closed(core), "Settings are closed until restart");
+    let (path, peers_shared) = (file_for(core), core.state.peers.is_shared());
+    let cfg = {
+        let _save = lock_saves();
+        ensure!(
+            !peers_shared
+                && !core.state.config.lock().shared_daemon.enabled
+                && !SharedDaemon::load(&path)?.enabled,
+            "Team sharing is unavailable on a shared daemon"
+        );
+        let mut cfg = crate::team_sharing::TeamSharingConfig::load(&path)?;
+        cfg.hosted_directory_enabled = enabled;
+        cfg.save(&path)?;
+        cfg
+    };
+    let mut live = core.state.config.lock();
+    let had = crate::team_sharing::hosted_sharing_config_on(&live, peers_shared);
+    live.team_sharing = cfg;
+    let now = crate::team_sharing::hosted_sharing_config_on(&live, peers_shared);
+    drop(live);
+    crate::phones::configure_locked(core);
+    crate::team_sharing::apply_hosted_transition(core, had, now);
+    Ok(())
 }
 
 /// Applies `config` under `PUBLISH` and tells every client.
@@ -5061,6 +5140,7 @@ fn apply_published_with_secrets(
     }
     crate::nudge::configure(core, config.nudge.after_secs())?;
     state.store.lock().ticks = config.ticks.clone();
+    rustls_provider::set_http1_only(config.http.http1_only);
     state.sign_ins.configure(&config.sign_ins);
     for (account, rev) in state.sign_ins.source_revisions() {
         state
@@ -5086,6 +5166,7 @@ fn apply_published_with_secrets(
         providers_changed,
         cleanup_changed,
         shared_changed,
+        had_hosted,
         changed_standalone_providers,
         changed_endpoint_api_keys,
         dropped_accounts,
@@ -5133,6 +5214,7 @@ fn apply_published_with_secrets(
             current.providers != config.providers,
             current.worktree_cleanup != config.worktree_cleanup,
             current.shared_daemon.enabled != config.shared_daemon.enabled,
+            crate::team_sharing::hosted_sharing_config_on(&current, state.peers.is_shared()),
             changed_standalone,
             changed_keys,
             dropped,
@@ -5181,6 +5263,9 @@ fn apply_published_with_secrets(
     crate::search::configure(core)?;
     core.emit("river-pilot-config", config.for_window(state)?)?;
     crate::phones::configure_locked(core);
+    let now_hosted =
+        crate::team_sharing::hosted_sharing_config_on(&config, state.peers.is_shared());
+    crate::team_sharing::apply_hosted_transition(core, had_hosted, now_hosted);
     crate::peers::reconcile_iroh_dials(core);
     crate::keep_awake::refresh(core);
     // Memory on: the memory agent thread exists from now, its queue
@@ -5383,7 +5468,11 @@ fn patch_locked(
         ("webSearchMode", WebSearchMode::path, WebSearchMode::patch),
         ("hostAccess", HostAccess::path, HostAccess::patch),
         ("sharedDaemon", SharedDaemon::path, SharedDaemon::patch),
-        ("nextMessage", NextMessage::path, NextMessage::patch),
+        (
+            "nextMessage",
+            NextMessage::path,
+            NextMessage::patch_selection,
+        ),
     ];
     for &(key, file_path, apply) in side_patches {
         if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove(key)) {

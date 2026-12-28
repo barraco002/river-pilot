@@ -41,7 +41,7 @@ import {
 import { attachedPrs } from './threadReferences';
 import { RunningWork } from './RunningWork';
 import { ThreadStarters } from './ThreadStarters';
-import { ThreadWaits } from './ThreadWaits';
+import { HostedWaits, ThreadWaits } from './ThreadWaits';
 import { type SlotStatus, SilentLine, StatusLine, StatusSlot, slotStatus } from './StatusSlot';
 import { closeWithMotion, useOpenMotion } from './heightMotion';
 import { Markdown } from './Markdown';
@@ -298,6 +298,7 @@ import { track } from './usage';
 import type {
   Attachment,
   Config,
+  HostedRequestWait,
   Item,
   NeedsHuman,
   QueuedMessage,
@@ -346,6 +347,7 @@ type ThreadChatProps = ThreadProps & {
   revealLatest?: boolean;
   repoUrl?: string;
   outstandingRequests?: OutstandingRequest[];
+  hostedRequests?: HostedRequestWait[];
   /** Threads waiting on the user's answer, for the Waiting-on strip. */
   blockedThreads?: ReadonlySet<string>;
   /** Includes Needs You cards which do not put the thread in Waiting. */
@@ -398,6 +400,7 @@ function ThreadChatInner({
   config,
   openPalette,
   outstandingRequests = [],
+  hostedRequests = [],
   blockedThreads = none,
   hasOpenNeed = false,
   fileDrop,
@@ -2134,6 +2137,7 @@ function ThreadChatInner({
                   <StatusLine status={slot} />
                 )}
               </StatusSlot>
+              <HostedWaits requests={hostedRequests} />
             </div>
             <div className="messages-spacer" ref={spacer} aria-hidden="true" />
           </div>

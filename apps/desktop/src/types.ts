@@ -13,8 +13,10 @@ export interface RetryState {
   rateLimitedSince?: string;
   /** Display name of the provider being retried, when known. */
   provider?: string;
-  /** Whether a busy wait is scoped to this account or the service. */
-  busyScope?: 'account' | 'service';
+  /** Model being retried, when known. */
+  model?: string;
+  /** Whether a busy wait is scoped to this account, one model, or the service. */
+  busyScope?: 'account' | 'model' | 'service';
 }
 
 export interface Thread {
@@ -920,6 +922,12 @@ export interface OutstandingRequest {
   summary: string;
 }
 
+export interface HostedRequestWait {
+  id: string;
+  callerId: string;
+  unreachableSince?: string;
+}
+
 export type NeedKind =
   'pr_approval' | 'pr_failed' | 'pr_blocked' | 'pr_pending' | 'question' | 'approval' | 'decision';
 
@@ -1263,6 +1271,7 @@ export interface Snapshot {
   needsHuman?: NeedsHuman[];
   repoUrls?: Record<string, string>;
   outstandingRequests?: OutstandingRequest[];
+  hostedRequests?: HostedRequestWait[];
   alerts: Record<string, number>;
   /** Undelivered peer events per thread. */
   inboxPending?: Record<string, number>;
@@ -1318,8 +1327,10 @@ export interface ModelOption extends ModelGroup {
   defaultContextWindow?: number;
   images?: boolean;
   tools?: boolean;
-  /** Offered for Tab suggestions (`next_message::offered`). Absent from older hosts. */
+  /** Recommended fast Tab suggestion model; the only tier on older hosts. */
   nextMessage?: boolean;
+  /** Other compatible model, explicitly offered by the host. */
+  nextMessageCompatible?: boolean;
 }
 
 /**

@@ -72,6 +72,15 @@ function Retry() {
       <RetryStatus
         retry={{ ...retry, provider: 'Example', rateLimitedSince: since, busyScope: 'account' }}
       />
+      <RetryStatus
+        retry={{
+          ...retry,
+          provider: 'Example',
+          model: 'gemini-2.5-pro',
+          rateLimitedSince: since,
+          busyScope: 'model',
+        }}
+      />
     </>
   );
 }

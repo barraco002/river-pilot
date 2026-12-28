@@ -31,6 +31,7 @@ pub struct HostedSession {
     live: AtomicBool,
     cancel: tokio::sync::Notify,
     inbound: Mutex<Vec<Weak<Welcomed>>>,
+    unreachable: Mutex<HashMap<String, (i64, bool)>>,
 }
 impl PartialEq for HostedSession {
     fn eq(&self, other: &Self) -> bool {
@@ -51,6 +52,20 @@ impl HostedSession {
             live: AtomicBool::new(true),
             cancel: tokio::sync::Notify::new(),
             inbound: Mutex::default(),
+            unreachable: Mutex::default(),
+        }
+    }
+    pub(crate) fn set_unreachable(&self, id: &str, unreachable: Option<(i64, i64)>) -> bool {
+        let mut g = self.unreachable.lock();
+        match unreachable {
+            None => g.remove(id).is_some_and(|(_, shown)| shown),
+            Some((now, after)) if self.is_live() => {
+                let e = g.entry(id.to_owned()).or_insert((now, false));
+                let flip = !e.1 && now.saturating_sub(e.0) >= after;
+                e.1 |= flip;
+                flip
+            }
+            Some(_) => false,
         }
     }
     pub fn is_live(&self) -> bool {
@@ -96,6 +111,7 @@ impl HostedSession {
     }
     fn finish_end(&self) {
         self.cancel.notify_waiters();
+        self.unreachable.lock().clear();
         let close = Close::new(CloseCode::TEAM_REVOKED, "Hosted session ended");
         let lines: Vec<_> = self
             .inbound
@@ -248,7 +264,49 @@ pub fn sync_hosted_session(core: &Core) -> Option<Arc<HostedSession>> {
             super::finish_revoked_external_turns(&core, &revoked).await;
         });
     }
+    super::iroh_transport::emit_hosted_waits_changed(core);
     next
+}
+
+pub(crate) fn current_hosted_waits(core: &Core) -> Result<Vec<serde_json::Value>> {
+    let (_, Some(want)) = desired_hosted_state(core) else {
+        return Ok(Vec::new());
+    };
+    let Ok((_, session)) = live_session(&core.state.root) else {
+        return Ok(Vec::new());
+    };
+    if session
+        .as_ref()
+        .is_some_and(|s| s.owner() != want.as_deref())
+    {
+        return Ok(Vec::new());
+    }
+    let Some(db) = super::TeamSharingDb::open_if_exists_read_only(&core.state.root)? else {
+        return Ok(Vec::new());
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let unreach = session.as_ref().map(|s| s.unreachable.lock().clone());
+    let mut out = Vec::new();
+    for rt in db.pending_hosted_routes(now, false)? {
+        if db
+            .hosted_request_route_owner(&rt.request_id)?
+            .as_deref()
+            .is_some_and(|o| want.as_deref() != Some(o))
+        {
+            continue;
+        }
+        let mut item = serde_json::json!({"id": rt.request_id, "callerId": rt.caller_thread_id});
+        if let Some(dt) = unreach
+            .as_ref()
+            .and_then(|m| m.get(&rt.request_id))
+            .filter(|(_, shown)| *shown)
+            .and_then(|(ms, _)| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*ms))
+        {
+            item["unreachableSince"] = dt.to_rfc3339().into();
+        }
+        out.push(item);
+    }
+    Ok(out)
 }
 pub(crate) fn end_hosted_session_for_root(root: &Path) {
     let prev = {

@@ -111,19 +111,33 @@ fn entry_point_name(ep: HostedEntryPoint) -> &'static str {
 
 type Gate = (Arc<Notify>, Arc<Notify>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MockProbeErr {
+    Disabled,
+    Transient,
+}
+
 struct MockHostedDir {
     id: &'static str,
     roots: Mutex<HashSet<PathBuf>>,
     owners: Mutex<HashMap<PathBuf, Option<String>>>,
     hosts_for_owner: Mutex<Vec<DirectoryHost>>,
+    probe_err: Mutex<Option<MockProbeErr>>,
+    probe_calls: AtomicUsize,
+    probe_on_call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mint_token: Mutex<String>,
     mint_calls: AtomicUsize,
     sync_calls: AtomicUsize,
+    unregister_calls: AtomicUsize,
+    unregister_fail_remaining: AtomicUsize,
+    unregister_gate: Mutex<Option<Gate>>,
     verify_gate: Mutex<Option<Gate>>,
     mint_gate: Mutex<Option<Gate>>,
     resolve_gate: Mutex<Option<Gate>>,
     sync_gate: Mutex<Option<Gate>>,
     expired_once: Mutex<bool>,
+    fail_on_remint: std::sync::atomic::AtomicBool,
+    failed_mints: AtomicUsize,
 }
 
 impl MockHostedDir {
@@ -133,14 +147,22 @@ impl MockHostedDir {
             roots: Mutex::default(),
             owners: Mutex::default(),
             hosts_for_owner: Mutex::default(),
+            probe_err: Mutex::default(),
+            probe_calls: AtomicUsize::new(0),
+            probe_on_call: Mutex::default(),
             mint_token: Mutex::new("tok-initial".into()),
             mint_calls: AtomicUsize::new(0),
             sync_calls: AtomicUsize::new(0),
+            unregister_calls: AtomicUsize::new(0),
+            unregister_fail_remaining: AtomicUsize::new(0),
+            unregister_gate: Mutex::default(),
             verify_gate: Mutex::default(),
             mint_gate: Mutex::default(),
             resolve_gate: Mutex::default(),
             sync_gate: Mutex::default(),
             expired_once: Mutex::new(false),
+            fail_on_remint: std::sync::atomic::AtomicBool::new(false),
+            failed_mints: AtomicUsize::new(0),
         })
     }
 
@@ -187,6 +209,33 @@ impl TeamDirectory for MockHostedDir {
             .contains(&core.state.root)
             .then(|| self.owners.lock().get(&core.state.root).cloned().flatten())
     }
+    fn unregister_host<'a>(
+        &'a self,
+        core: &'a Core,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        if !self.roots.lock().contains(&core.state.root) {
+            return Box::pin(async { Ok(()) });
+        }
+        let gate = self.unregister_gate.lock().take();
+        Box::pin(async move {
+            self.unregister_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((hit, go)) = gate {
+                hit.notify_one();
+                go.notified().await;
+            }
+            let left = self.unregister_fail_remaining.load(Ordering::SeqCst);
+            if left > 0
+                && self
+                    .unregister_fail_remaining
+                    .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                anyhow::bail!("transient unregister failure");
+            }
+            Ok(())
+        })
+    }
     fn list_peers<'a>(&'a self, _: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryPeer>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -209,6 +258,30 @@ impl TeamDirectory for MockHostedDir {
             Ok(hosts)
         })
     }
+    fn probe_owner_hosts<'a>(
+        &'a self,
+        core: &'a Core,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<DirectoryHost>>>> {
+        let avail = self.is_available(core);
+        let err = *self.probe_err.lock();
+        let hosts = self.hosts_for_owner.lock().clone();
+        self.probe_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(cb) = self.probe_on_call.lock().take() {
+            cb();
+        }
+        Box::pin(async move {
+            if !avail {
+                return Ok(None);
+            }
+            match err {
+                Some(MockProbeErr::Disabled) => Err(anyhow::Error::new(super::TeamSharingDisabled)),
+                Some(MockProbeErr::Transient) => Err(anyhow!("500 temporary directory failure")),
+                None => Ok(Some(hosts)),
+            }
+        })
+    }
     fn mint_attestation<'a>(
         &'a self,
         _: &'a Core,
@@ -217,17 +290,29 @@ impl TeamDirectory for MockHostedDir {
         self.mint_calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.mint_gate.lock().take();
         let tok = self.mint_token.lock().clone();
+        let failed_mints = if tok == "__FAIL__" {
+            Some(self.failed_mints.fetch_add(1, Ordering::SeqCst))
+        } else {
+            None
+        };
         Box::pin(async move {
             if let Some((hit, go)) = gate {
                 hit.notify_one();
                 go.notified().await;
             }
+            if failed_mints.is_some() {
+                return Err(anyhow!("simulated forced refresh failure"));
+            }
             Ok(Some(tok))
         })
     }
     fn invalidate_attestation(&self, _: &Core, _: EndpointId) {
-        *self.mint_token.lock() =
-            format!("tok-remint-{}", self.mint_calls.load(Ordering::SeqCst) + 1);
+        if self.fail_on_remint.load(Ordering::SeqCst) {
+            *self.mint_token.lock() = "__FAIL__".into();
+        } else {
+            *self.mint_token.lock() =
+                format!("tok-remint-{}", self.mint_calls.load(Ordering::SeqCst) + 1);
+        }
     }
     fn verify_attestation<'a>(
         &'a self,
@@ -1883,6 +1968,7 @@ async fn hosted_session_p0_p1_regressions() -> Result<()> {
                     state: "pending_hosted".into(),
                 },
                 s2.owner(),
+                None,
             )?;
         let deliv_resp = deliver_result_idempotent(
             &core,
@@ -2323,6 +2409,7 @@ async fn hosted_session_p0_p1_regressions() -> Result<()> {
                     state: "pending_hosted".into(),
                 },
                 s_alice.owner(),
+                None,
             )?;
         dir.set_owner(&core, Some("sub-carol"));
         let s_carol = sync_hosted_session(&core).context("s_carol")?;
@@ -2722,6 +2809,7 @@ async fn caller_expired_pending_hosted_route_posts_visible_failure_and_wakes_cal
                     state: "pending_hosted".into(),
                 },
                 s_bob.owner(),
+                None,
             )?;
         }
     }
@@ -2844,6 +2932,7 @@ async fn caller_expired_pending_hosted_route_posts_visible_failure_and_wakes_cal
                     state: "pending_hosted".into(),
                 },
                 s_bob.owner(),
+                None,
             )?;
     }
     rpcs::sync_share_fence(&core)?;
@@ -4569,6 +4658,12 @@ fn delete_request_route_rolls_back_owner_metadata_atomically_on_delete_failure()
     let tmp = tempfile::tempdir()?;
     let mut db = TeamSharingDb::open(tmp.path(), "host-caller")?;
     let req_id = "req-atomic-route-del";
+    let probe_meta = (
+        "mock-hosted-dir".into(),
+        "sub-bob".into(),
+        Some("host-bob".into()),
+        Some("tid-bob".into()),
+    );
     db.upsert_hosted_request_route_durable(
         &super::RemoteRequestRoute {
             request_id: req_id.into(),
@@ -4579,7 +4674,9 @@ fn delete_request_route_rolls_back_owner_metadata_atomically_on_delete_failure()
             state: "pending_hosted".into(),
         },
         Some("sub-alice"),
+        Some(&probe_meta),
     )?;
+    assert_eq!(db.hosted_request_route_probe(req_id)?, Some(probe_meta));
     assert_eq!(
         db.hosted_request_route_owner(req_id)?.as_deref(),
         Some("sub-alice")
@@ -4613,5 +4710,2567 @@ fn delete_request_route_rolls_back_owner_metadata_atomically_on_delete_failure()
     assert!(db.delete_request_route(req_id)?);
     assert!(db.get_request_route(req_id)?.is_none());
     assert!(db.hosted_request_route_owner(req_id)?.is_none());
+    assert!(db.hosted_request_route_probe(req_id)?.is_none());
+    Ok(())
+}
+
+/// Minimal older-host Iroh protocol double: accepts `Hello` + `WarpSend`,
+/// and replies to `RequestStatus` with pre-PR-A unsupported error codes.
+#[derive(Clone)]
+struct OlderHostProtocol {
+    host_id: String,
+    request_status_seen: Arc<AtomicUsize>,
+}
+
+impl river_pilot_net::Protocol for OlderHostProtocol {
+    fn alpn(&self) -> &[u8] {
+        TEAM_ALPN
+    }
+    fn knows(&self, _: &EndpointId) -> bool {
+        false
+    }
+    fn pool_for(&self, _: &EndpointId) -> river_pilot_net::Pool {
+        river_pilot_net::Pool::Stranger
+    }
+    fn after_welcome_bidi_streams(&self) -> u32 {
+        8
+    }
+    fn after_welcome_uni_streams(&self) -> u32 {
+        0
+    }
+    fn serve(
+        &self,
+        conn: river_pilot_net::Unwelcomed,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        let (host_id, seen) = (self.host_id.clone(), self.request_status_seen.clone());
+        Box::pin(async move {
+            let Ok((mut s, mut r)) = conn.accept_stream().await else {
+                return;
+            };
+            let Ok(TeamRequest::Hello { .. }) = read_frame(&mut r).await else {
+                return;
+            };
+            let rid = conn.remote_id().to_string();
+            let Ok(w) = conn.welcome(rid) else {
+                return;
+            };
+            let _ = write_frame(
+                &mut s,
+                &TeamResponse::HelloAck {
+                    version: TEAM_WIRE_VERSION,
+                    host_id,
+                    share_set_version: 5,
+                    supports_reply_delivery: true,
+                },
+            )
+            .await;
+            while let Ok((mut tx, mut rx)) = w.connection().accept_bi().await {
+                match read_frame::<_, TeamRequest>(&mut rx).await {
+                    Ok(TeamRequest::WarpSend { request_id, .. }) => {
+                        let _ = write_frame(
+                            &mut tx,
+                            &TeamResponse::WarpSent {
+                                request_id,
+                                queued_id: "older-q-1".into(),
+                            },
+                        )
+                        .await;
+                    }
+                    Ok(TeamRequest::RequestStatus { .. }) => {
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        let code = ["bad_request", "unknown_method", "unsupported"][n % 3];
+                        let _ = write_frame(
+                            &mut tx,
+                            &TeamResponse::Error {
+                                code: code.into(),
+                                message: "Invalid request frame".into(),
+                            },
+                        )
+                        .await;
+                    }
+                    _ => {
+                        let _ = write_frame(
+                            &mut tx,
+                            &TeamResponse::Error {
+                                code: "bad_request".into(),
+                                message: "Invalid request frame".into(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Table-driven verification of the <= 5 min sequential pending-hosted-request probe,
+/// `RequestStatus` RPC, `403 team_sharing_disabled`, outage/quota recovery, race guards,
+/// Finding #14 legacy zero-guessing, round-robin cursor + cache dedup, backwards compatibility,
+/// zero-oracle isolation, `ANALYZE` query plans, and 24 h reaper backstop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_hosted_request_probe_table() -> Result<()> {
+    assert!(
+        !super::TeamSharingConfig::default().hosted_directory_enabled,
+        "hostedDirectoryEnabled gate MUST remain false by default"
+    );
+
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeCase {
+        HostSignOut,
+        HostAccountSwitch,
+        HostCrashLostRequest,
+        HostCrashCanceledRequest,
+        RecoverableOutageResumes,
+        RecoverableQuotaRetryResumes,
+        HealthyLongRunningTurn,
+        HostBrieflyOffline,
+        ReplyRaceGuardDelivered,
+        ReplyRaceGuardCrashWindow,
+        OlderHostUnsupportedRequestStatus,
+        ServerOffSwitchDisabled,
+        TransientDirectoryError,
+    }
+
+    let cases = [
+        ProbeCase::HostSignOut,
+        ProbeCase::HostAccountSwitch,
+        ProbeCase::HostCrashLostRequest,
+        ProbeCase::HostCrashCanceledRequest,
+        ProbeCase::RecoverableOutageResumes,
+        ProbeCase::RecoverableQuotaRetryResumes,
+        ProbeCase::HealthyLongRunningTurn,
+        ProbeCase::HostBrieflyOffline,
+        ProbeCase::ReplyRaceGuardDelivered,
+        ProbeCase::ReplyRaceGuardCrashWindow,
+        ProbeCase::OlderHostUnsupportedRequestStatus,
+        ProbeCase::ServerOffSwitchDisabled,
+        ProbeCase::TransientDirectoryError,
+    ];
+
+    let dir = MockHostedDir::new("hosted-probe-table-dir");
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+
+    for case in cases {
+        *dir.probe_err.lock() = None;
+        dir.probe_calls.store(0, Ordering::SeqCst);
+
+        let (_ta, core_a, tid_a, _, share_id, _sa) = setup_hosted_core(&dir, "sub-alice").await?;
+        let (_tb, core_b, tid_b, _, _, s_b) = setup_hosted_core(&dir, "sub-bob").await?;
+        let older_seen = Arc::new(AtomicUsize::new(0));
+        let srv_ep = if matches!(case, ProbeCase::OlderHostUnsupportedRequestStatus) {
+            Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+                OlderHostProtocol {
+                    host_id: core_a.state.host.clone(),
+                    request_status_seen: older_seen.clone(),
+                },
+            )))
+            .await?
+        } else {
+            Endpoint::bind(
+                loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
+            )
+            .await?
+        };
+        let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+        let tr_b = loopback_transport(&core_b, &cli_ep);
+        let peer_a = srv_ep.id().to_string();
+        *dir.hosts_for_owner.lock() = vec![DirectoryHost {
+            host_id: core_a.state.host.clone(),
+            host_name: "Alice Mac".into(),
+            endpoint_id: peer_a.clone(),
+            relays: Vec::new(),
+            addrs: vec![ep_addr_str(&srv_ep)],
+            applied_version: 5,
+            last_seen_at_ms: chrono::Utc::now().timestamp_millis(),
+        }];
+
+        // Pause Alice's queue so healthy turns stay queued/running deterministically.
+        core_a.state.store.lock().conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.queuePaused',json('true')) WHERE id=?1",
+            [&tid_a],
+        )?;
+
+        let route = RemoteRoute {
+            namespace: format!("dir:{}", dir.id),
+            root_share_id: share_id.clone(),
+            version: 5,
+            object_kind: "thread".into(),
+            object_id: tid_a.clone(),
+            owner_id: "sub-alice".into(),
+            host_id: core_a.state.host.clone(),
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+        };
+        let req_id = format!("probe-{case:?}");
+        let _ = tr_b
+            .warp_send(
+                &route,
+                &tid_b,
+                &req_id,
+                ExternalContextKind::Request,
+                "check status",
+            )
+            .await?;
+
+        // Zero-oracle + cross-account same-endpoint + indexed-plan checks while Alice holds Bob's active request.
+        if matches!(case, ProbeCase::HealthyLongRunningTurn) {
+            let s_alice = sync_hosted_session(&core_a).context("s_alice")?;
+            let carol = ExternalCallerIdentity::hosted_staff(
+                SecretKey::generate().public().to_string(),
+                "carol@acme.example",
+                "acme.example",
+                Some("acme.example"),
+            );
+            let resp_other = dispatch_rpc(
+                &core_a,
+                &carol,
+                Some(&s_alice),
+                TeamRequest::RequestStatus {
+                    share_id: share_id.clone(),
+                    request_id: req_id.clone(),
+                    thread_id: Some(tid_a.clone()),
+                },
+            )?;
+            assert!(
+                matches!(resp_other, TeamResponse::RequestStatus { ref status } if status == "unknown"),
+                "Peer B must NEVER observe Peer A's request status: {resp_other:?}"
+            );
+            let carol_same_ep = ExternalCallerIdentity::hosted_staff(
+                cli_ep.id().to_string(),
+                "carol@acme.example",
+                "acme.example",
+                Some("acme.example"),
+            );
+            let resp_same_ep = dispatch_rpc(
+                &core_a,
+                &carol_same_ep,
+                Some(&s_alice),
+                TeamRequest::RequestStatus {
+                    share_id: share_id.clone(),
+                    request_id: req_id.clone(),
+                    thread_id: Some(tid_a.clone()),
+                },
+            )?;
+            assert!(
+                matches!(resp_same_ep, TeamResponse::RequestStatus { ref status } if status == "unknown"),
+                "Different account reusing same endpoint_id must NEVER observe Peer A's request: {resp_same_ep:?}"
+            );
+            let bob_caller = hosted_caller(cli_ep.id().to_string());
+            let resp_bad_share = dispatch_rpc(
+                &core_a,
+                &bob_caller,
+                Some(&s_alice),
+                TeamRequest::RequestStatus {
+                    share_id: "nonexistent-share".into(),
+                    request_id: req_id.clone(),
+                    thread_id: Some(tid_a.clone()),
+                },
+            )?;
+            assert!(
+                matches!(resp_bad_share, TeamResponse::RequestStatus { ref status } if status == "unknown"),
+                "Unknown/revoked share must collapse to zero-oracle unknown: {resp_bad_share:?}"
+            );
+            let resp_none_tid = dispatch_rpc(
+                &core_a,
+                &bob_caller,
+                Some(&s_alice),
+                TeamRequest::RequestStatus {
+                    share_id: share_id.clone(),
+                    request_id: req_id.clone(),
+                    thread_id: None,
+                },
+            )?;
+            assert!(
+                matches!(resp_none_tid, TeamResponse::RequestStatus { ref status } if status == "running"),
+                "thread_id: None must resolve active request via partial indexes: {resp_none_tid:?}"
+            );
+            // Verify exact production `Store::external_request_status_sql` stays strictly on the
+            // three `requests_external_team_*` partial indexes (ZERO `SCAN t`, ZERO `requests_thread`,
+            // ZERO unindexed `SCAN r`) EVEN AFTER `ANALYZE` with 100 threads x 10 local rows AND
+            // 15 external rows concentrated on `local-thread-0` (both tid=Some & tid=None)!
+            {
+                let st = core_a.state.store.lock();
+                for i in 0..100 {
+                    let lt = format!("local-thread-{i}");
+                    st.conn.execute(
+                        "INSERT INTO threads(id,body) VALUES(?1,json_object('id',?1,'status','idle'))",
+                        [&lt],
+                    )?;
+                    for j in 0..10 {
+                        let lr = format!("local-req-{i}-{j}");
+                        st.conn.execute(
+                            "INSERT INTO requests(id,thread_id,body) VALUES(?1,?2,json_object('id',?1,'state','completed','caller',json_object('kind','user')))",
+                            rusqlite::params![&lr, &lt],
+                        )?;
+                    }
+                }
+                for k in 0..15 {
+                    let er = format!("ext-skew-req-{k}");
+                    st.conn.execute(
+                        "INSERT INTO requests(id,thread_id,body) VALUES(?1,'local-thread-0',json_object('id',?1,'state','completed','outcome','canceled','hostedOwner','sub-alice','externalReplyDelivered',json('true'),'caller',json_object('kind','external_team','peerId','p','email','bob@acme.example','shareId','s','requestId',?1),'externalTeamCaller',json_object('peerId','p','email','bob@acme.example','shareId','s','requestId',?1)))",
+                        [&er],
+                    )?;
+                }
+                st.conn.execute_batch("ANALYZE;")?;
+                for has_tid in [false, true] {
+                    let q = format!(
+                        "EXPLAIN QUERY PLAN {}",
+                        crate::store::Store::external_request_status_sql(has_tid)
+                    );
+                    let mut stmt = st.conn.prepare(&q)?;
+                    let shares_json = serde_json::to_string(std::slice::from_ref(&share_id))?;
+                    let mut args: Vec<&dyn rusqlite::ToSql> = vec![
+                        &"peer-x",
+                        &"req-x",
+                        &"sub-alice",
+                        &shares_json,
+                        &"bob@acme.example",
+                    ];
+                    let t0 = "local-thread-0";
+                    if has_tid {
+                        args.push(&t0);
+                    }
+                    let plan: Vec<String> = stmt
+                        .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert!(
+                        plan.iter().all(|p| !p.contains("SCAN t")
+                            && !p.contains("requests_thread")
+                            && (!p.contains("SCAN r")
+                                || p.contains("USING INDEX requests_external_team"))),
+                        "ANALYZE query plan regressed (has_tid={has_tid}): {plan:?}"
+                    );
+                }
+            }
+        }
+
+        let race_done = Arc::new(Notify::new());
+        match case {
+            ProbeCase::HostSignOut => {
+                dir.hosts_for_owner.lock().clear();
+                end_via_signout(&dir, &core_a);
+            }
+            ProbeCase::HostAccountSwitch => {
+                dir.hosts_for_owner.lock().clear();
+                dir.set_owner(&core_a, Some("sub-carol"));
+                let _ = sync_hosted_session(&core_a);
+            }
+            ProbeCase::HostCrashLostRequest => {
+                core_a
+                    .state
+                    .store
+                    .lock()
+                    .conn
+                    .execute("DELETE FROM requests", [])?;
+            }
+            ProbeCase::HostCrashCanceledRequest => {
+                let rid: String = core_a.state.store.lock().conn.query_row(
+                    "SELECT id FROM requests WHERE thread_id=?1 LIMIT 1",
+                    [&tid_a],
+                    |r| r.get(0),
+                )?;
+                assert!(
+                    core_a
+                        .state
+                        .store
+                        .lock()
+                        .cancel_external_team_request_by_id(&tid_a, &rid)?
+                );
+            }
+            ProbeCase::RecoverableOutageResumes => {
+                {
+                    let st = core_a.state.store.lock();
+                    let rid: String = st.conn.query_row(
+                        "SELECT id FROM requests WHERE thread_id=?1 LIMIT 1",
+                        [&tid_a],
+                        |r| r.get(0),
+                    )?;
+                    st.conn.execute(
+                        "UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','failed','$.externalReplyDelivered',json('true'),'$.externalTeamCaller',json_extract(body,'$.caller')) WHERE id=?1",
+                        [&rid],
+                    )?;
+                    st.conn.execute(
+                        "UPDATE threads SET body=json_set(body,'$.requestId',?2,'$.status','failed','$.failedOn',json_object('kind','gateway','baseUrl','https://gw.example/v1','since','2026-12-27T00:00:00Z','attempts',1),'$.stoppedByUser',json('false'),'$.stoppedByAll',json('false')) WHERE id=?1",
+                        rusqlite::params![&tid_a, &rid],
+                    )?;
+                }
+                let s_alice = sync_hosted_session(&core_a).context("s_alice")?;
+                let r = dispatch_rpc(
+                    &core_a,
+                    &hosted_caller(cli_ep.id().to_string()),
+                    Some(&s_alice),
+                    TeamRequest::RequestStatus {
+                        share_id: share_id.clone(),
+                        request_id: req_id.clone(),
+                        thread_id: Some(tid_a.clone()),
+                    },
+                )?;
+                assert!(
+                    matches!(r, TeamResponse::RequestStatus { ref status } if status == "running"),
+                    "gateway outage failedOn must report running, not {r:?}"
+                );
+            }
+            ProbeCase::RecoverableQuotaRetryResumes => {
+                {
+                    let st = core_a.state.store.lock();
+                    let rid: String = st.conn.query_row(
+                        "SELECT id FROM requests WHERE thread_id=?1 LIMIT 1",
+                        [&tid_a],
+                        |r| r.get(0),
+                    )?;
+                    st.conn.execute(
+                        "UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','failed','$.externalReplyDelivered',json('true'),'$.externalTeamCaller',json_extract(body,'$.caller')) WHERE id=?1",
+                        [&rid],
+                    )?;
+                    st.conn.execute(
+                        "UPDATE threads SET body=json_set(body,'$.requestId',?2,'$.status','failed','$.persistent',json_object('tickSecs',3600,'retryAfter','2099-01-01T00:00:00Z'),'$.stoppedByUser',json('false'),'$.stoppedByAll',json('false')) WHERE id=?1",
+                        rusqlite::params![&tid_a, &rid],
+                    )?;
+                }
+                let s_alice = sync_hosted_session(&core_a).context("s_alice")?;
+                let r = dispatch_rpc(
+                    &core_a,
+                    &hosted_caller(cli_ep.id().to_string()),
+                    Some(&s_alice),
+                    TeamRequest::RequestStatus {
+                        share_id: share_id.clone(),
+                        request_id: req_id.clone(),
+                        thread_id: Some(tid_a.clone()),
+                    },
+                )?;
+                assert!(
+                    matches!(r, TeamResponse::RequestStatus { ref status } if status == "running"),
+                    "quota retryAfter must report running, not {r:?}"
+                );
+            }
+            ProbeCase::HealthyLongRunningTurn => {}
+            ProbeCase::HostBrieflyOffline => {
+                srv_ep
+                    .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "offline"))
+                    .await;
+            }
+            ProbeCase::ReplyRaceGuardDelivered => {
+                dir.hosts_for_owner.lock().clear();
+                let (cb, pa, sh, req, sb, done) = (
+                    core_b.clone(),
+                    peer_a.clone(),
+                    share_id.clone(),
+                    req_id.clone(),
+                    s_b.clone(),
+                    race_done.clone(),
+                );
+                push_test_hook("before_probe_fail_commit", req_id.clone(), move || {
+                    let caller = hosted_caller(pa);
+                    let r = deliver_result_idempotent(
+                        &cb,
+                        &caller,
+                        Some(&sb),
+                        &req,
+                        &sh,
+                        "alice-t",
+                        json!({ "text": "arrived right before probe commit", "failed": false }),
+                    )
+                    .expect("race deliver_result_idempotent");
+                    assert!(matches!(r, TeamResponse::ResultDelivered));
+                    done.notify_one();
+                });
+            }
+            ProbeCase::ReplyRaceGuardCrashWindow => {
+                dir.hosts_for_owner.lock().clear();
+                let ev = super::iroh_protocol::external_reply_peer_event(
+                    format!("team-reply:{req_id}"),
+                    &peer_a,
+                    &share_id,
+                    &req_id,
+                    PeerKind::Result,
+                    r#"{"text":"already in sqlite"}"#,
+                );
+                core_b
+                    .state
+                    .store
+                    .lock()
+                    .insert_peer_event(&tid_b, &ev.from, &ev)?;
+            }
+            ProbeCase::OlderHostUnsupportedRequestStatus => {}
+            ProbeCase::ServerOffSwitchDisabled => {
+                *dir.probe_err.lock() = Some(MockProbeErr::Disabled);
+            }
+            ProbeCase::TransientDirectoryError => {
+                *dir.probe_err.lock() = Some(MockProbeErr::Transient);
+            }
+        }
+
+        super::set_hosted_probe_interval_for_test(
+            &core_b.state.root,
+            Some(Duration::from_millis(25)),
+        );
+
+        let expect_failure = matches!(
+            case,
+            ProbeCase::HostSignOut
+                | ProbeCase::HostAccountSwitch
+                | ProbeCase::HostCrashLostRequest
+                | ProbeCase::HostCrashCanceledRequest
+                | ProbeCase::ServerOffSwitchDisabled
+        );
+
+        if expect_failure {
+            let dl = tokio::time::Instant::now() + WAIT;
+            loop {
+                let db = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+                let uv: i64 =
+                    core_b
+                        .state
+                        .store
+                        .lock()
+                        .conn
+                        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                if db.get_request_route(&req_id)?.is_none() && uv < 10 {
+                    assert!(db.hosted_request_route_owner(&req_id)?.is_none());
+                    assert!(db.hosted_request_route_probe(&req_id)?.is_none());
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "case {case:?}: probe did not fail pending_hosted route within bound (uv={uv})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let items_json =
+                serde_json::to_string(&core_b.state.store.lock().transcript_page(&tid_b, None)?)?;
+            assert!(
+                items_json.contains(&format!("team-reply-expired:{req_id}")),
+                "case {case:?}: missing visible failure event: {items_json}"
+            );
+            if matches!(case, ProbeCase::ServerOffSwitchDisabled) {
+                assert!(
+                    items_json.contains("turned off for now"),
+                    "case {case:?}: expected plain 'turned off for now' wording: {items_json}"
+                );
+            } else {
+                assert!(
+                    items_json.contains("no longer available"),
+                    "case {case:?}: expected plain 'no longer available' wording: {items_json}"
+                );
+            }
+        } else {
+            let dl = tokio::time::Instant::now()
+                + if matches!(case, ProbeCase::HostBrieflyOffline) {
+                    Duration::from_secs(25)
+                } else {
+                    WAIT
+                };
+            match case {
+                ProbeCase::ReplyRaceGuardDelivered => {
+                    timeout(WAIT, race_done.notified()).await?;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                ProbeCase::ReplyRaceGuardCrashWindow => loop {
+                    let st = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+                        .get_request_route(&req_id)?
+                        .map(|r| r.state);
+                    let woke = !core_b.state.store.lock().has_pending_peers(&tid_b)?;
+                    if st.as_deref() == Some("delivered") && woke {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < dl,
+                        "crash-window guard did not settle and wake caller (state={st:?}, woke={woke})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                },
+                _ => {
+                    let want_ticks = if matches!(case, ProbeCase::HostBrieflyOffline) {
+                        2
+                    } else {
+                        3
+                    };
+                    loop {
+                        let ticks = dir.probe_calls.load(Ordering::SeqCst);
+                        let older_ok =
+                            !matches!(case, ProbeCase::OlderHostUnsupportedRequestStatus)
+                                || older_seen.load(Ordering::SeqCst) >= 3;
+                        if ticks >= want_ticks && older_ok {
+                            break;
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < dl,
+                            "case {case:?}: probes did not tick"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let rt = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+                        .get_request_route(&req_id)?
+                        .context("non-failing case must keep pending_hosted route")?;
+                    assert_eq!(rt.state, "pending_hosted", "case {case:?}");
+                    let resp = deliver_result_idempotent(
+                        &core_b,
+                        &hosted_caller(peer_a.clone()),
+                        Some(&s_b),
+                        &req_id,
+                        &share_id,
+                        &tid_a,
+                        json!({ "text": format!("recovered reply {case:?}"), "failed": false }),
+                    )?;
+                    assert!(
+                        matches!(resp, TeamResponse::ResultDelivered),
+                        "case {case:?}"
+                    );
+                }
+            }
+            let items_json =
+                serde_json::to_string(&core_b.state.store.lock().transcript_page(&tid_b, None)?)?;
+            assert!(
+                items_json.contains(&format!("team-reply:{req_id}")),
+                "case {case:?}: genuine reply missing: {items_json}"
+            );
+            assert!(
+                !items_json.contains(&format!("team-reply-expired:{req_id}")),
+                "case {case:?}: MUST NOT emit contradictory expiry failure event: {items_json}"
+            );
+        }
+
+        super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+        cleanup_core(&dir, &core_a);
+        cleanup_core(&dir, &core_b);
+        srv_ep
+            .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+            .await;
+        cli_ep
+            .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+            .await;
+    }
+
+    // Targeted regression checks:
+    // (A) Warp share moved out of shared warp collapses `RequestStatus` to `"unknown"`.
+    // (B) `purge_thread` & `clear_move_entries` clean `hosted_route_owner:*` and `hosted_route_probe:*`.
+    // (C) Cleanup-error retry: pre-existing `team-reply-expired:{req}` deletes route without duplicating event.
+    // (D) Completed `resume=true` row with `outcome='stopped'` reports `"canceled"`, never stuck `"running"`.
+    // (E) Detached `commit_probed_failure` still emits live peer event after outer cancellation.
+    // (F) Finding #14 legacy routes: ZERO guessing on member routes; root `share` route fails on host-gone/canceled
+    //     but keeps waiting on `"unknown"` when `thread_id: None`.
+    // (G) Round-robin cursor (`N = 16` per pass) + per-pass lookup cache deduplication.
+    {
+        let (_ta, core_a, tid_a, _, _, s_a) = setup_hosted_core(&dir, "sub-alice").await?;
+        let warp_id = "warp-shared-probe";
+        core_a.state.store.lock().conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.warp',?2) WHERE id=?1",
+            rusqlite::params![&tid_a, warp_id],
+        )?;
+        let warp_share = "share-warp-probe";
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut db_a = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
+            .with_hosted_owner(Some(Some("sub-alice".into())));
+        let _ = db_a.upsert_share(UpsertShareInput {
+            id: Some(warp_share.into()),
+            target_kind: super::ShareTargetKind::Warp,
+            target_id: warp_id.into(),
+            host_ids: vec![core_a.state.host.clone()],
+            audience_kind: super::AudienceKind::Org,
+            permission: super::SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?;
+        drop(db_a);
+        let bob_ep = SecretKey::generate().public().to_string();
+        let bob = hosted_caller(bob_ep.clone());
+        let _ = dispatch_rpc(
+            &core_a,
+            &bob,
+            Some(&s_a),
+            TeamRequest::WarpSend {
+                share_id: warp_share.into(),
+                thread_id: tid_a.clone(),
+                from_thread_id: "bob-caller".into(),
+                request_id: "req-warp-move".into(),
+                kind: ExternalContextKind::Request,
+                text: "in shared warp".into(),
+                min_share_set_version: None,
+            },
+        )?;
+        let r1 = dispatch_rpc(
+            &core_a,
+            &bob,
+            Some(&s_a),
+            TeamRequest::RequestStatus {
+                share_id: warp_share.into(),
+                request_id: "req-warp-move".into(),
+                thread_id: None,
+            },
+        )?;
+        assert!(matches!(r1, TeamResponse::RequestStatus { ref status } if status == "running"));
+        core_a.state.store.lock().conn.execute(
+            "UPDATE threads SET body=json_remove(body,'$.warp') WHERE id=?1",
+            [&tid_a],
+        )?;
+        let r2 = dispatch_rpc(
+            &core_a,
+            &bob,
+            Some(&s_a),
+            TeamRequest::RequestStatus {
+                share_id: warp_share.into(),
+                request_id: "req-warp-move".into(),
+                thread_id: None,
+            },
+        )?;
+        assert!(
+            matches!(r2, TeamResponse::RequestStatus { ref status } if status == "unknown"),
+            "thread moved out of shared warp must collapse to unknown: {r2:?}"
+        );
+
+        // (B) purge_thread & clear_move_entries clean route owner + probe metadata.
+        let mut db_a = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?;
+        let pmeta = (dir.id.to_owned(), "sub-bob".into(), None, None);
+        db_a.upsert_hosted_request_route_durable(
+            &RemoteRequestRoute {
+                request_id: "req-purge-meta".into(),
+                peer_id: bob_ep.clone(),
+                caller_thread_id: tid_a.clone(),
+                share_id: warp_share.into(),
+                deadline_ms: now + 60_000,
+                state: "pending_hosted".into(),
+            },
+            Some("sub-alice"),
+            Some(&pmeta),
+        )?;
+        db_a.purge_thread(&tid_a)?;
+        assert!(db_a.hosted_request_route_owner("req-purge-meta")?.is_none());
+        assert!(db_a.hosted_request_route_probe("req-purge-meta")?.is_none());
+
+        // (C) Pre-existing failure event + pending_hosted route (cleanup-error retry path).
+        let ev = super::iroh_protocol::external_reply_peer_event(
+            "team-reply-expired:req-cleanup-retry".into(),
+            &bob_ep,
+            warp_share,
+            "req-cleanup-retry",
+            PeerKind::Failure,
+            r#"{"requestId":"req-cleanup-retry","expired":true,"message":"prior attempt"}"#,
+        );
+        core_a
+            .state
+            .store
+            .lock()
+            .insert_peer_event(&tid_a, &ev.from, &ev)?;
+        db_a.upsert_hosted_request_route_durable(
+            &RemoteRequestRoute {
+                request_id: "req-cleanup-retry".into(),
+                peer_id: bob_ep.clone(),
+                caller_thread_id: tid_a.clone(),
+                share_id: warp_share.into(),
+                deadline_ms: now - 1_000,
+                state: "pending_hosted".into(),
+            },
+            Some("sub-alice"),
+            None,
+        )?;
+        drop(db_a);
+        super::iroh_transport::schedule_hosted_fence_reconcile(&core_a);
+        let dl = tokio::time::Instant::now() + WAIT;
+        while TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
+            .get_request_route("req-cleanup-retry")?
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "cleanup-retry route not deleted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let inbox_count: i64 = core_a.state.store.lock().conn.query_row(
+            "SELECT COUNT(*) FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.id')='team-reply-expired:req-cleanup-retry'",
+            [&tid_a],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            inbox_count, 1,
+            "cleanup retry must not duplicate failure event"
+        );
+
+        // (D) Completed `resume=true` row with `outcome='stopped'` reports `"canceled"`.
+        let r_stopped_resumed = "req-stopped-resume-true";
+        let stopped_id = uuid::Uuid::new_v4().to_string();
+        core_a.state.store.lock().conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.warp',?2,'$.status','idle','$.stoppedByUser',json('true'),'$.requestId',?3) WHERE id=?1",
+            rusqlite::params![&tid_a, warp_id, &stopped_id],
+        )?;
+        core_a.state.store.lock().conn.execute(
+            "INSERT INTO requests(id,thread_id,body) VALUES(?1,?2,json_object('id',?1,'state','completed','outcome','stopped','resume',json('true'),'externalReplyDelivered',json('true'),'hostedOwner','sub-alice','caller',json_object('kind','user'),'externalTeamCaller',json_object('peerId',?3,'email','bob@acme.example','shareId',?4,'requestId',?5)))",
+            rusqlite::params![&stopped_id, &tid_a, &bob.peer_id, warp_share, r_stopped_resumed],
+        )?;
+        let r_stop = dispatch_rpc(
+            &core_a,
+            &bob,
+            Some(&s_a),
+            TeamRequest::RequestStatus {
+                share_id: warp_share.into(),
+                request_id: r_stopped_resumed.into(),
+                thread_id: Some(tid_a.clone()),
+            },
+        )?;
+        assert!(
+            matches!(r_stop, TeamResponse::RequestStatus { ref status } if status == "canceled"),
+            "stopped resume=true row must report canceled, not stuck running: {r_stop:?}"
+        );
+
+        // (E) Detached `commit_probed_failure` still emits live peer event after outer cancellation.
+        let cancel_req = "req-cancel-wake-preserved";
+        let mut db_a = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?;
+        let rt_cancel = RemoteRequestRoute {
+            request_id: cancel_req.into(),
+            peer_id: bob.peer_id.clone(),
+            caller_thread_id: tid_a.clone(),
+            share_id: warp_share.into(),
+            deadline_ms: now + 600_000,
+            state: "pending_hosted".into(),
+        };
+        db_a.upsert_hosted_request_route_durable(&rt_cancel, Some("sub-alice"), None)?;
+        drop(db_a);
+        let hook_entered = Arc::new(std::sync::Barrier::new(2));
+        let hook_release = Arc::new(std::sync::Barrier::new(2));
+        let (he, hr) = (hook_entered.clone(), hook_release.clone());
+        push_test_hook(
+            "before_probe_fail_commit",
+            cancel_req.to_owned(),
+            move || {
+                he.wait();
+                hr.wait();
+            },
+        );
+        let bc = Arc::new(crate::link::serve::Broadcast::default());
+        let mut events = bc.subscribe();
+        let core_ev = Core::new(core_a.state.clone(), bc, core_a.platform.clone());
+        let sa_clone = s_a.clone();
+        let timed = tokio::time::timeout(Duration::from_millis(50), async move {
+            let fut = super::iroh_transport::commit_probed_failure(
+                &core_ev,
+                &sa_clone,
+                rt_cancel,
+                "canceled-timeout test",
+            );
+            tokio::pin!(fut);
+            let wait_hook = tokio::task::spawn_blocking(move || hook_entered.wait());
+            let _ = tokio::join!(fut, wait_hook);
+        })
+        .await;
+        assert!(
+            timed.is_err(),
+            "outer timeout must cancel awaiting future while hook holds commit"
+        );
+        tokio::task::spawn_blocking(move || hook_release.wait()).await?;
+        let dl = tokio::time::Instant::now() + WAIT;
+        loop {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+                && ev
+                    .to_string()
+                    .contains(&format!("team-reply-expired:{cancel_req}"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "detached spawn_blocking commit must still emit peer event after outer cancellation"
+            );
+        }
+        assert!(
+            TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
+                .get_request_route(cancel_req)?
+                .is_none(),
+            "route must be deleted after detached commit completes"
+        );
+
+        // (F) Finding #14 legacy route checks:
+        //   F1: Legacy Warp route WITHOUT root `object_kind='share'` route (ONLY member `thread` route)
+        //       MUST NEVER be guessed or false-failed!
+        //   F2: Legacy route WITH root `object_kind='share'` route (no `hosted_route_probe`, so `thread_id: None`)
+        //       MUST keep waiting if registered host returns `"unknown"` (never false-fail on ambiguous legacy answer),
+        //       and MUST fail if host is gone from directory!
+        let srv_ep = Endpoint::bind(
+            loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
+        )
+        .await?;
+        let (_tb, core_b, tid_b, _, _, s_b) = setup_hosted_core(&dir, "sub-bob").await?;
+        let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+        let _tr_b = loopback_transport(&core_b, &cli_ep);
+        let peer_a = srv_ep.id().to_string();
+        *dir.probe_err.lock() = None;
+        dir.probe_calls.store(0, Ordering::SeqCst);
+        *dir.hosts_for_owner.lock() = vec![DirectoryHost {
+            host_id: core_a.state.host.clone(),
+            host_name: "Alice Mac".into(),
+            endpoint_id: peer_a.clone(),
+            relays: Vec::new(),
+            addrs: vec![ep_addr_str(&srv_ep)],
+            applied_version: 5,
+            last_seen_at_ms: now,
+        }];
+        {
+            let mut db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+            // F1: member-only thread route (NO root `share` route!)
+            db_b.upsert_remote_routes_batch(&[RemoteRoute {
+                namespace: format!("dir:{}", dir.id),
+                root_share_id: "legacy-warp-no-root".into(),
+                version: 1,
+                object_kind: "thread".into(),
+                object_id: "some-other-thread".into(),
+                owner_id: "sub-alice".into(),
+                host_id: "wrong-host".into(),
+                expires_at_ms: now + 600_000,
+            }])?;
+            db_b.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: "req-legacy-no-root".into(),
+                    peer_id: bob_ep.clone(),
+                    caller_thread_id: tid_b.clone(),
+                    share_id: "legacy-warp-no-root".into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                s_b.owner(),
+                None,
+            )?;
+            // F2: share-level root route (no `hosted_route_probe`, so `host_id=None, thread_id=None`).
+            // Host is registered (`peer_a`) and will answer `"unknown"` because `req-legacy-with-root`
+            // is absent on Alice -> MUST keep waiting (never fail on `"unknown"` when `thread_id: None`)!
+            db_b.upsert_remote_routes_batch(&[RemoteRoute {
+                namespace: format!("dir:{}", dir.id),
+                root_share_id: warp_share.into(),
+                version: 1,
+                object_kind: "share".into(),
+                object_id: warp_share.into(),
+                owner_id: "sub-alice".into(),
+                host_id: core_a.state.host.clone(),
+                expires_at_ms: now + 600_000,
+            }])?;
+            db_b.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: "req-legacy-with-root".into(),
+                    peer_id: peer_a.clone(),
+                    caller_thread_id: tid_b.clone(),
+                    share_id: warp_share.into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                s_b.owner(),
+                None,
+            )?;
+        }
+        super::set_hosted_probe_interval_for_test(
+            &core_b.state.root,
+            Some(Duration::from_millis(25)),
+        );
+        super::iroh_transport::schedule_hosted_fence_reconcile(&core_b);
+        let dl = tokio::time::Instant::now() + WAIT;
+        while dir.probe_calls.load(Ordering::SeqCst) < 3 {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "legacy probe did not tick"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+            assert!(
+                db_b.get_request_route("req-legacy-no-root")?.is_some(),
+                "legacy Warp route without root share route must NEVER be guessed or false-failed"
+            );
+            assert!(
+                db_b.get_request_route("req-legacy-with-root")?.is_some(),
+                "legacy route with thread_id=None must keep waiting on 'unknown'"
+            );
+        }
+        // Now remove Alice's host from directory -> `req-legacy-with-root` fails cleanly,
+        // while `req-legacy-no-root` (no root share route!) STILL stays untouched!
+        dir.hosts_for_owner.lock().clear();
+        let dl = tokio::time::Instant::now() + WAIT;
+        while TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+            .get_request_route("req-legacy-with-root")?
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "legacy route with root share route must fail once host disappears"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+                .get_request_route("req-legacy-no-root")?
+                .is_some(),
+            "legacy route without root share route must remain untouched even when directory hosts empty"
+        );
+        super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+        {
+            let mut db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+            db_b.clear_move_entries()?;
+            assert!(
+                db_b.hosted_request_route_owner("req-legacy-no-root")?
+                    .is_none()
+            );
+            assert!(
+                db_b.hosted_request_route_probe("req-legacy-no-root")?
+                    .is_none()
+            );
+        }
+
+        // (G) Production probe timing (`180s..=240s` < 5 min) + multi-batch sweep (>16 routes):
+        // Verify Batch 2 runs immediately in the SAME sweep (NOT waiting another 600 s interval!),
+        // shares the sweep lookup cache (1 `probe_owner_hosts` call for all 20 routes!), and does
+        // NOT hot-loop when all 20 routes are healthy!
+        for _ in 0..50 {
+            let d = super::iroh_transport::next_hosted_probe_delay(std::path::Path::new(
+                "/nonexistent-prod-timing-root",
+            ));
+            assert!(
+                (Duration::from_secs(180)..=Duration::from_secs(240)).contains(&d),
+                "production probe delay out of [180s, 240s] bound: {d:?}"
+            );
+        }
+        dir.probe_calls.store(0, Ordering::SeqCst);
+        {
+            let mut db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+            let pm = (
+                dir.id.to_owned(),
+                "sub-alice".into(),
+                Some(core_a.state.host.clone()),
+                Some(tid_a.clone()),
+            );
+            for i in 0..20 {
+                db_b.upsert_hosted_request_route_durable(
+                    &RemoteRequestRoute {
+                        request_id: format!("req-rr-{i:02}"),
+                        peer_id: peer_a.clone(),
+                        caller_thread_id: tid_b.clone(),
+                        share_id: warp_share.into(),
+                        deadline_ms: now + 86_400_000,
+                        state: "pending_hosted".into(),
+                    },
+                    s_b.owner(),
+                    Some(&pm),
+                )?;
+            }
+        }
+        // Switch interval to 600 s on the VERY FIRST probe call so Batch 2 would time out if it
+        // slept another probe interval instead of continuing the sweep immediately!
+        let root_b_for_cb = core_b.state.root.clone();
+        *dir.probe_on_call.lock() = Some(Box::new(move || {
+            super::set_hosted_probe_interval_for_test(
+                &root_b_for_cb,
+                Some(Duration::from_secs(600)),
+            );
+        }));
+        super::set_hosted_probe_interval_for_test(
+            &core_b.state.root,
+            Some(Duration::from_millis(25)),
+        );
+        super::iroh_transport::schedule_hosted_fence_reconcile(&core_b);
+        let dl = tokio::time::Instant::now() + WAIT;
+        loop {
+            let rem = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+                .pending_hosted_routes(now, false)?
+                .len();
+            if rem == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "multi-batch sweep must finish all 20 routes without waiting 600s (remaining={rem})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            dir.probe_calls.load(Ordering::SeqCst),
+            1,
+            "shared sweep lookup cache must deduplicate all 20 routes across batches into 1 HTTP call"
+        );
+        super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+
+        // Also verify 35 healthy routes complete 1 sweep (3 batches) and then sleep 600 s
+        // with ZERO hot-loop!
+        let older_20_seen = Arc::new(AtomicUsize::new(0));
+        let srv_ep_20 = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+            OlderHostProtocol {
+                host_id: core_a.state.host.clone(),
+                request_status_seen: older_20_seen.clone(),
+            },
+        )))
+        .await?;
+        let peer_20 = srv_ep_20.id().to_string();
+        *dir.hosts_for_owner.lock() = vec![DirectoryHost {
+            host_id: core_a.state.host.clone(),
+            host_name: "Alice Mac".into(),
+            endpoint_id: peer_20.clone(),
+            relays: Vec::new(),
+            addrs: vec![ep_addr_str(&srv_ep_20)],
+            applied_version: 5,
+            last_seen_at_ms: now,
+        }];
+        dir.probe_calls.store(0, Ordering::SeqCst);
+        {
+            let mut db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+            let pm = (
+                dir.id.to_owned(),
+                "sub-alice".into(),
+                Some(core_a.state.host.clone()),
+                Some(tid_a.clone()),
+            );
+            for i in 0..35 {
+                db_b.upsert_hosted_request_route_durable(
+                    &RemoteRequestRoute {
+                        request_id: format!("req-healthy-35-{i:02}"),
+                        peer_id: peer_20.clone(),
+                        caller_thread_id: tid_b.clone(),
+                        share_id: warp_share.into(),
+                        deadline_ms: now + 86_400_000,
+                        state: "pending_hosted".into(),
+                    },
+                    s_b.owner(),
+                    Some(&pm),
+                )?;
+            }
+        }
+        let root_b_for_cb2 = core_b.state.root.clone();
+        *dir.probe_on_call.lock() = Some(Box::new(move || {
+            super::set_hosted_probe_interval_for_test(
+                &root_b_for_cb2,
+                Some(Duration::from_secs(600)),
+            );
+        }));
+        super::set_hosted_probe_interval_for_test(
+            &core_b.state.root,
+            Some(Duration::from_millis(25)),
+        );
+        super::iroh_transport::schedule_hosted_fence_reconcile(&core_b);
+        let dl = tokio::time::Instant::now() + WAIT;
+        while older_20_seen.load(Ordering::SeqCst) < 35 {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "healthy 35-route sweep did not probe all 35 routes across 3 batches (seen={})",
+                older_20_seen.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            older_20_seen.load(Ordering::SeqCst),
+            35,
+            "healthy 35-route sweep must probe each route once across 3 batches and sleep 600s without hot-looping"
+        );
+        assert_eq!(dir.probe_calls.load(Ordering::SeqCst), 3);
+        super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+        srv_ep_20
+            .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+            .await;
+
+        // (H) Route deletion failure after durable `insert_peer_event`:
+        //   1. `commit_probed_failure` MUST STILL emit live peer event on Broadcast (never dropped!).
+        //   2. Late `DeliverResult` (even after restart with unexpired surviving route!) MUST BE
+        //      REJECTED with ZERO contradictory `team-reply:{req}`, and MUST clean up the route!
+        let del_fail_req = "req-delete-fail-blocks-late-reply";
+        {
+            let mut db_a = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?;
+            db_a.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: del_fail_req.into(),
+                    peer_id: bob.peer_id.clone(),
+                    caller_thread_id: tid_a.clone(),
+                    share_id: warp_share.into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                s_a.owner(),
+                None,
+            )?;
+            db_a.exec_batch_for_test(
+                "CREATE TRIGGER abort_probe_route_del BEFORE DELETE ON remote_request_routes \
+                 BEGIN SELECT RAISE(ABORT, 'simulated sidecar delete failure'); END;",
+            )?;
+        }
+        let bc_h = Arc::new(crate::link::serve::Broadcast::default());
+        let mut events_h = bc_h.subscribe();
+        let core_h = Core::new(core_a.state.clone(), bc_h, core_a.platform.clone());
+        super::iroh_transport::commit_probed_failure(
+            &core_h,
+            &s_a,
+            RemoteRequestRoute {
+                request_id: del_fail_req.into(),
+                peer_id: bob.peer_id.clone(),
+                caller_thread_id: tid_a.clone(),
+                share_id: warp_share.into(),
+                deadline_ms: now + 86_400_000,
+                state: "pending_hosted".into(),
+            },
+            "simulated probe failure before delete error",
+        )
+        .await;
+        // Verify live Broadcast event arrived DESPITE sidecar delete failure!
+        let dl = tokio::time::Instant::now() + WAIT;
+        loop {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(100), events_h.recv()).await
+                && ev
+                    .to_string()
+                    .contains(&format!("team-reply-expired:{del_fail_req}"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "live peer event must still emit when sidecar route delete fails after threads.sqlite commit"
+            );
+        }
+        // Surviving route MUST ALREADY have `deadline_ms == 0` durably persisted BEFORE
+        // `team-reply-expired:*` committed, so even a rolled-back pre-probe `uv=10` binary
+        // (which checks ONLY `now > rt.deadline_ms`, not `has_peer_event`) rejects late
+        // `DeliverResult` and reaps the route idempotently!
+        let surviving = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
+            .get_request_route(del_fail_req)?
+            .context("trigger should have left surviving pending_hosted route")?;
+        assert_eq!(
+            surviving.deadline_ms, 0,
+            "surviving route after delete failure must have deadline_ms=0 for pre-probe rollback safety"
+        );
+        // Drop trigger (simulating restart/recovery):
+        // (H1) Pre-probe rollback path (`now > rt.deadline_ms`): `deliver_result_idempotent`
+        //      rejects late reply without inserting `team-reply:{req}`, and reaper cleans it up
+        //      idempotently with ZERO duplicate failure event.
+        TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
+            .exec_batch_for_test("DROP TRIGGER abort_probe_route_del;")?;
+        let rollback_resp = deliver_result_idempotent(
+            &core_a,
+            &bob,
+            Some(&s_a),
+            del_fail_req,
+            warp_share,
+            "bob-t",
+            json!({ "text": "contradictory late reply on rollback", "failed": false }),
+        )?;
+        assert!(
+            matches!(rollback_resp, TeamResponse::Error { .. }),
+            "expired surviving route must reject late DeliverResult (pre-probe rollback contract): {rollback_resp:?}"
+        );
+        assert!(
+            !core_a
+                .state
+                .store
+                .lock()
+                .has_peer_event(&tid_a, &format!("team-reply:{del_fail_req}"))?,
+            "contradictory team-reply must NEVER be inserted after team-reply-expired committed"
+        );
+        // (H2) Defense-in-depth on new binary: even if a route remained unexpired alongside a
+        //      durable `team-reply-expired:{req}`, `deliver_result_idempotent` STILL rejects it
+        //      and deletes the stale route!
+        TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?.upsert_request_route_durable(
+            &RemoteRequestRoute {
+                deadline_ms: now + 86_400_000,
+                ..surviving
+            },
+        )?;
+        let late_resp = deliver_result_idempotent(
+            &core_a,
+            &bob,
+            Some(&s_a),
+            del_fail_req,
+            warp_share,
+            "bob-t",
+            json!({ "text": "contradictory late reply", "failed": false }),
+        )?;
+        assert!(
+            matches!(late_resp, TeamResponse::Error { .. }),
+            "late DeliverResult after durable probe failure must be rejected, got {late_resp:?}"
+        );
+        assert!(
+            !core_a
+                .state
+                .store
+                .lock()
+                .has_peer_event(&tid_a, &format!("team-reply:{del_fail_req}"))?,
+            "contradictory team-reply must NEVER be inserted after team-reply-expired committed"
+        );
+        assert!(
+            TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
+                .get_request_route(del_fail_req)?
+                .is_none(),
+            "rejected late DeliverResult must clean up surviving stale route"
+        );
+        let fail_count: i64 = core_a.state.store.lock().conn.query_row(
+            "SELECT COUNT(*) FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.id')=?2",
+            rusqlite::params![&tid_a, format!("team-reply-expired:{del_fail_req}")],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fail_count, 1, "exactly one failure event in peer_inbox");
+
+        // (I) `remove_peer_acl_and_routes` atomically cleans `hosted_route_owner:*` and `hosted_route_probe:*`.
+        {
+            let mut db_a = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?;
+            let pm = (
+                dir.id.to_owned(),
+                "sub-bob".into(),
+                None,
+                Some(tid_a.clone()),
+            );
+            db_a.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: "req-peer-rm-meta".into(),
+                    peer_id: bob.peer_id.clone(),
+                    caller_thread_id: tid_a.clone(),
+                    share_id: warp_share.into(),
+                    deadline_ms: now + 60_000,
+                    state: "pending_hosted".into(),
+                },
+                Some("sub-alice"),
+                Some(&pm),
+            )?;
+            let _ = db_a.remove_peer_acl_and_routes(&bob.peer_id)?;
+            assert!(db_a.get_request_route("req-peer-rm-meta")?.is_none());
+            assert!(
+                db_a.hosted_request_route_owner("req-peer-rm-meta")?
+                    .is_none()
+            );
+            assert!(
+                db_a.hosted_request_route_probe("req-peer-rm-meta")?
+                    .is_none()
+            );
+        }
+
+        cleanup_core(&dir, &core_a);
+        cleanup_core(&dir, &core_b);
+        srv_ep
+            .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+            .await;
+        cli_ep
+            .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+            .await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_unreachable_peers_do_not_delay_signed_out_host_failure() -> Result<()> {
+    let dir = MockHostedDir::new("hosted-probe-slow-peers-dir");
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+    let (_tb, core_b, tid_b, _, _, s_b) = setup_hosted_core(&dir, "sub-bob").await?;
+    let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let _tr_b = loopback_transport(&core_b, &cli_ep);
+
+    // 16 distinct registered-but-unreachable peers (blackhole UDP sockets that silently drop
+    // QUIC Initial packets so each Iroh RequestStatus RPC hangs for the full STEP_DEADLINE=10s)
+    // sorted lexicographically ahead of a 17th request whose host has signed out.
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut blackholes = Vec::with_capacity(16);
+    let mut registered_hosts = Vec::with_capacity(16);
+    let mut slow_reqs = Vec::with_capacity(16);
+    for i in 0..16 {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = sock.local_addr()?.to_string();
+        let peer_id = SecretKey::generate().public().to_string();
+        registered_hosts.push(DirectoryHost {
+            host_id: format!("slow-host-{i:02}"),
+            host_name: format!("Slow Host {i:02}"),
+            endpoint_id: peer_id.clone(),
+            relays: Vec::new(),
+            addrs: vec![addr],
+            applied_version: 1,
+            last_seen_at_ms: now,
+        });
+        slow_reqs.push((
+            format!("req-{i:02}-slow"),
+            format!("slow-host-{i:02}"),
+            peer_id,
+        ));
+        blackholes.push(sock);
+    }
+    *dir.hosts_for_owner.lock() = registered_hosts;
+
+    let signed_out_req = "req-16-signed-out";
+    let signed_out_peer = SecretKey::generate().public().to_string();
+    {
+        let mut db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+        for (req_id, host_id, peer_id) in &slow_reqs {
+            let pm = (
+                dir.id.to_owned(),
+                "sub-slow".into(),
+                Some(host_id.clone()),
+                Some("remote-tid".into()),
+            );
+            db_b.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: req_id.clone(),
+                    peer_id: peer_id.clone(),
+                    caller_thread_id: tid_b.clone(),
+                    share_id: "share-slow".into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                s_b.owner(),
+                Some(&pm),
+            )?;
+        }
+        let pm_gone = (
+            dir.id.to_owned(),
+            "sub-gone".into(),
+            Some("gone-host".into()),
+            Some("remote-tid-gone".into()),
+        );
+        db_b.upsert_hosted_request_route_durable(
+            &RemoteRequestRoute {
+                request_id: signed_out_req.into(),
+                peer_id: signed_out_peer,
+                caller_thread_id: tid_b.clone(),
+                share_id: "share-gone".into(),
+                deadline_ms: now + 86_400_000,
+                state: "pending_hosted".into(),
+            },
+            s_b.owner(),
+            Some(&pm_gone),
+        )?;
+    }
+
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, Some(Duration::from_millis(25)));
+    super::iroh_transport::schedule_hosted_fence_reconcile(&core_b);
+
+    // Must resolve well before even a single STEP_DEADLINE (10s), proving Phase 1 directory
+    // lookups fail the signed-out host before slow/unreachable Iroh RPCs run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let has_fail = core_b
+            .state
+            .store
+            .lock()
+            .has_peer_event(&tid_b, &format!("team-reply-expired:{signed_out_req}"))?;
+        let route_gone = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+            .get_request_route(signed_out_req)?
+            .is_none();
+        if has_fail && route_gone {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "signed-out host request behind 16 slow/unreachable peers did not fail visibly before Iroh timeouts (has_fail={has_fail}, route_gone={route_gone})"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // All 16 registered-but-unreachable slow peers must remain pending_hosted (no false failure).
+    {
+        let db_b = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?;
+        for (req_id, _, _) in &slow_reqs {
+            assert!(
+                db_b.get_request_route(req_id)?.is_some(),
+                "slow registered peer {req_id} must remain pending_hosted"
+            );
+            assert!(
+                !core_b
+                    .state
+                    .store
+                    .lock()
+                    .has_peer_event(&tid_b, &format!("team-reply-expired:{req_id}"))?,
+                "slow registered peer {req_id} must not be falsely failed"
+            );
+        }
+    }
+
+    // Cancel session & stop reaper cleanly.
+    end_via_signout(&dir, &core_b);
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+    cleanup_core(&dir, &core_b);
+    drop(blackholes);
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_account_switch_between_batches_never_reuses_sweep_cache_or_budget() -> Result<()> {
+    let dir = MockHostedDir::new("hosted-probe-cross-acct-dir");
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+    let (_tc, core, tid, _, _, _sa) = setup_hosted_core(&dir, "sub-alice").await?;
+    let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let _tr = loopback_transport(&core, &cli_ep);
+
+    // Two distinct live remote peers sharing the same target owner lookup key `("dir", "sub-shared", None)`:
+    // - Account A ("sub-alice") has 17 pending routes to `srv_ep_a` (so Batch 1 dials 16 and returns `left = 1`).
+    // - Account B ("sub-bob") has 2 healthy pending routes to `srv_ep_b` (which is NOT in Alice's host list!).
+    let seen_a = Arc::new(AtomicUsize::new(0));
+    let seen_b = Arc::new(AtomicUsize::new(0));
+    let srv_ep_a = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        OlderHostProtocol {
+            host_id: "host-a".into(),
+            request_status_seen: seen_a.clone(),
+        },
+    )))
+    .await?;
+    let srv_ep_b = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        OlderHostProtocol {
+            host_id: "host-b".into(),
+            request_status_seen: seen_b.clone(),
+        },
+    )))
+    .await?;
+    let peer_a = srv_ep_a.id().to_string();
+    let peer_b = srv_ep_b.id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let host_a = DirectoryHost {
+        host_id: "host-a".into(),
+        host_name: "Host A".into(),
+        endpoint_id: peer_a.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep_a)],
+        applied_version: 1,
+        last_seen_at_ms: now,
+    };
+    let host_b = DirectoryHost {
+        host_id: "host-b".into(),
+        host_name: "Host B".into(),
+        endpoint_id: peer_b.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep_b)],
+        applied_version: 1,
+        last_seen_at_ms: now,
+    };
+    // During Alice's Batch 1, `probe_owner_hosts("sub-shared")` returns ONLY `[host_a]`.
+    *dir.hosts_for_owner.lock() = vec![host_a];
+    dir.probe_calls.store(0, Ordering::SeqCst);
+
+    {
+        let mut db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
+        let pm = (
+            dir.id.to_owned(),
+            "sub-shared".into(),
+            None,
+            Some("remote-tid".into()),
+        );
+        for i in 0..17 {
+            db.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: format!("req-a-{i:02}"),
+                    peer_id: peer_a.clone(),
+                    caller_thread_id: tid.clone(),
+                    share_id: "share-a".into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                Some("sub-alice"),
+                Some(&pm),
+            )?;
+        }
+        for i in 0..2 {
+            db.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: format!("req-b-{i:02}"),
+                    peer_id: peer_b.clone(),
+                    caller_thread_id: tid.clone(),
+                    share_id: "share-b".into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                Some("sub-bob"),
+                Some(&pm),
+            )?;
+        }
+    }
+
+    // Strictly between Batch 1 returning `left = 1` and Batch 2 starting, switch active account
+    // from "sub-alice" to "sub-bob" and update directory hosts to `[host_b]`.
+    let (d_hook, c_hook, hb_hook) = (dir.clone(), core.clone(), host_b);
+    let root_key = core.state.root.to_string_lossy().into_owned();
+    push_test_hook("after_probe_batch", root_key, move || {
+        *d_hook.hosts_for_owner.lock() = vec![hb_hook];
+        d_hook.set_owner(&c_hook, Some("sub-bob"));
+        let _ = sync_hosted_session(&c_hook);
+        super::set_hosted_probe_interval_for_test(
+            &c_hook.state.root,
+            Some(Duration::from_secs(600)),
+        );
+    });
+
+    super::set_hosted_probe_interval_for_test(&core.state.root, Some(Duration::from_millis(25)));
+    super::iroh_transport::schedule_hosted_fence_reconcile(&core);
+
+    // Wait for Batch 2 under Bob to probe BOTH of Bob's routes (proving:
+    // 1. Alice's cached `[host_a]` did NOT leak into Bob to falsely fail Bob's routes,
+    // 2. Bob made a fresh directory lookup (`probe_calls >= 2`), and
+    // 3. Alice's leftover `budget = 1` did NOT truncate Bob's 2-route sweep to 1!).
+    let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+    while seen_b.load(Ordering::SeqCst) < 2 {
+        if tokio::time::Instant::now() >= dl {
+            let (b0_failed, b1_failed) = {
+                let st = core.state.store.lock();
+                (
+                    st.has_peer_event(&tid, "team-reply-expired:req-b-00")?,
+                    st.has_peer_event(&tid, "team-reply-expired:req-b-01")?,
+                )
+            };
+            anyhow::bail!(
+                "Bob did not probe both healthy routes after cross-account switch between batches (seen_a={}, seen_b={}, probe_calls={}, b0_failed={}, b1_failed={})",
+                seen_a.load(Ordering::SeqCst),
+                seen_b.load(Ordering::SeqCst),
+                dir.probe_calls.load(Ordering::SeqCst),
+                b0_failed,
+                b1_failed,
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        seen_a.load(Ordering::SeqCst),
+        16,
+        "Alice Batch 1 should have probed 16 routes"
+    );
+    assert_eq!(
+        seen_b.load(Ordering::SeqCst),
+        2,
+        "Bob must probe BOTH routes without budget truncation"
+    );
+    assert!(
+        dir.probe_calls.load(Ordering::SeqCst) >= 2,
+        "Bob must issue a fresh directory lookup rather than reusing Alice's sweep_cache"
+    );
+    {
+        let db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
+        let st = core.state.store.lock();
+        for i in 0..2 {
+            let rid = format!("req-b-{i:02}");
+            assert!(
+                db.get_request_route(&rid)?.is_some(),
+                "Bob's healthy route {rid} must NOT be deleted by Alice's stale sweep_cache"
+            );
+            assert!(
+                !st.has_peer_event(&tid, &format!("team-reply-expired:{rid}"))?,
+                "Bob's healthy route {rid} must NOT receive a false failure from Alice's sweep_cache"
+            );
+        }
+    }
+
+    end_via_signout(&dir, &core);
+    super::set_hosted_probe_interval_for_test(&core.state.root, None);
+    cleanup_core(&dir, &core);
+    srv_ep_a
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    srv_ep_b
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_recovery_new_request_between_batches_is_not_failed_by_stale_absence() -> Result<()> {
+    let dir = MockHostedDir::new("hosted-probe-recovery-dir");
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+    let (_tc, core, tid, _, _, s) = setup_hosted_core(&dir, "sub-bob").await?;
+    let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let _tr = loopback_transport(&core, &cli_ep);
+
+    let seen_a = Arc::new(AtomicUsize::new(0));
+    let seen_rec = Arc::new(AtomicUsize::new(0));
+    let srv_ep_a = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        OlderHostProtocol {
+            host_id: "host-a".into(),
+            request_status_seen: seen_a.clone(),
+        },
+    )))
+    .await?;
+    let srv_ep_rec = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        OlderHostProtocol {
+            host_id: "host-rec".into(),
+            request_status_seen: seen_rec.clone(),
+        },
+    )))
+    .await?;
+    let peer_a = srv_ep_a.id().to_string();
+    let peer_rec = srv_ep_rec.id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let host_a = DirectoryHost {
+        host_id: "host-a".into(),
+        host_name: "Host A".into(),
+        endpoint_id: peer_a.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep_a)],
+        applied_version: 1,
+        last_seen_at_ms: now,
+    };
+    let host_rec = DirectoryHost {
+        host_id: "host-rec".into(),
+        host_name: "Host Rec".into(),
+        endpoint_id: peer_rec.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep_rec)],
+        applied_version: 1,
+        last_seen_at_ms: now,
+    };
+    // Batch 1 sees `host_a` registered (17 routes -> Batch 1 dials 16, left = 1), while `host_rec`
+    // is absent (`req-gone-00` fails in Phase 1).
+    *dir.hosts_for_owner.lock() = vec![host_a.clone()];
+    {
+        let mut db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
+        let pm_a = (
+            dir.id.to_owned(),
+            "sub-a".into(),
+            Some("host-a".into()),
+            Some("tid-a".into()),
+        );
+        for i in 0..17 {
+            db.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: format!("req-a-{i:02}"),
+                    peer_id: peer_a.clone(),
+                    caller_thread_id: tid.clone(),
+                    share_id: "share-a".into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                s.owner(),
+                Some(&pm_a),
+            )?;
+        }
+        let pm_rec = (
+            dir.id.to_owned(),
+            "sub-rec".into(),
+            Some("host-rec".into()),
+            Some("tid-rec".into()),
+        );
+        db.upsert_hosted_request_route_durable(
+            &RemoteRequestRoute {
+                request_id: "req-gone-00".into(),
+                peer_id: peer_rec.clone(),
+                caller_thread_id: tid.clone(),
+                share_id: "share-rec".into(),
+                deadline_ms: now + 86_400_000,
+                state: "pending_hosted".into(),
+            },
+            s.owner(),
+            Some(&pm_rec),
+        )?;
+    }
+
+    // Between Batch 1 and Batch 2: `host_rec` recovers and accepts a brand-new healthy request
+    // `req-recovered-new` under the exact same `(dir, "sub-rec", Some("host-rec"))` lookup key.
+    let (d_hook, c_hook, tid_hook, owner_hook, pr_hook) = (
+        dir.clone(),
+        core.clone(),
+        tid.clone(),
+        s.owner().map(str::to_owned),
+        peer_rec.clone(),
+    );
+    let root_key = core.state.root.to_string_lossy().into_owned();
+    push_test_hook("after_probe_batch", root_key, move || {
+        *d_hook.hosts_for_owner.lock() = vec![host_a, host_rec];
+        let mut db = TeamSharingDb::open(&c_hook.state.root, &c_hook.state.host).unwrap();
+        let pm_rec = (
+            d_hook.id.to_owned(),
+            "sub-rec".into(),
+            Some("host-rec".into()),
+            Some("tid-rec".into()),
+        );
+        db.upsert_hosted_request_route_durable(
+            &RemoteRequestRoute {
+                request_id: "req-recovered-new".into(),
+                peer_id: pr_hook,
+                caller_thread_id: tid_hook,
+                share_id: "share-rec".into(),
+                deadline_ms: now + 86_400_000,
+                state: "pending_hosted".into(),
+            },
+            owner_hook.as_deref(),
+            Some(&pm_rec),
+        )
+        .unwrap();
+        super::set_hosted_probe_interval_for_test(
+            &c_hook.state.root,
+            Some(Duration::from_secs(600)),
+        );
+    });
+
+    super::set_hosted_probe_interval_for_test(&core.state.root, Some(Duration::from_millis(25)));
+    super::iroh_transport::schedule_hosted_fence_reconcile(&core);
+
+    // Wait for Batch 2 to finish probing the remaining `req-a-16` (`seen_a == 17`).
+    let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+    while seen_a.load(Ordering::SeqCst) < 17 {
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "Batch 2 did not finish remaining route (seen_a={}, seen_rec={})",
+            seen_a.load(Ordering::SeqCst),
+            seen_rec.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        core.state
+            .store
+            .lock()
+            .has_peer_event(&tid, "team-reply-expired:req-gone-00")?,
+        "original absent-host route must fail in Batch 1"
+    );
+    assert!(
+        !core
+            .state
+            .store
+            .lock()
+            .has_peer_event(&tid, "team-reply-expired:req-recovered-new")?,
+        "newly accepted request after host recovery must NEVER be failed by Batch 1's stale absence cache"
+    );
+    assert!(
+        TeamSharingDb::open(&core.state.root, &core.state.host)?
+            .get_request_route("req-recovered-new")?
+            .is_some(),
+        "newly accepted request after host recovery must stay pending_hosted"
+    );
+
+    end_via_signout(&dir, &core);
+    super::set_hosted_probe_interval_for_test(&core.state.root, None);
+    cleanup_core(&dir, &core);
+    srv_ep_a
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    srv_ep_rec
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_after_phase1_detected_on_next_batch_without_stale_presence() -> Result<()> {
+    let dir = MockHostedDir::new("hosted-probe-post-phase1-signout-dir");
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+    let (_tc, core, tid, _, _, s) = setup_hosted_core(&dir, "sub-bob").await?;
+    let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let _tr = loopback_transport(&core, &cli_ep);
+
+    let seen_a = Arc::new(AtomicUsize::new(0));
+    let seen_late = Arc::new(AtomicUsize::new(0));
+    let srv_ep_a = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        OlderHostProtocol {
+            host_id: "host-a".into(),
+            request_status_seen: seen_a.clone(),
+        },
+    )))
+    .await?;
+    let srv_ep_late = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        OlderHostProtocol {
+            host_id: "host-late".into(),
+            request_status_seen: seen_late.clone(),
+        },
+    )))
+    .await?;
+    let peer_a = srv_ep_a.id().to_string();
+    let peer_late = srv_ep_late.id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let host_a = DirectoryHost {
+        host_id: "host-a".into(),
+        host_name: "Host A".into(),
+        endpoint_id: peer_a.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep_a)],
+        applied_version: 1,
+        last_seen_at_ms: now,
+    };
+    let host_late = DirectoryHost {
+        host_id: "host-late".into(),
+        host_name: "Host Late".into(),
+        endpoint_id: peer_late.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep_late)],
+        applied_version: 1,
+        last_seen_at_ms: now,
+    };
+    // During Batch 1, BOTH `host_a` (16 routes `req-00..req-15`) and `host_late` (`req-z-signout`)
+    // are registered; Batch 1 dials `req-00..req-15` and returns `left = 1`.
+    *dir.hosts_for_owner.lock() = vec![host_a.clone(), host_late];
+    {
+        let mut db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
+        let pm_a = (
+            dir.id.to_owned(),
+            "sub-a".into(),
+            Some("host-a".into()),
+            Some("tid-a".into()),
+        );
+        for i in 0..16 {
+            db.upsert_hosted_request_route_durable(
+                &RemoteRequestRoute {
+                    request_id: format!("req-{i:02}"),
+                    peer_id: peer_a.clone(),
+                    caller_thread_id: tid.clone(),
+                    share_id: "share-a".into(),
+                    deadline_ms: now + 86_400_000,
+                    state: "pending_hosted".into(),
+                },
+                s.owner(),
+                Some(&pm_a),
+            )?;
+        }
+        let pm_late = (
+            dir.id.to_owned(),
+            "sub-late".into(),
+            Some("host-late".into()),
+            Some("tid-late".into()),
+        );
+        db.upsert_hosted_request_route_durable(
+            &RemoteRequestRoute {
+                request_id: "req-z-signout".into(),
+                peer_id: peer_late,
+                caller_thread_id: tid.clone(),
+                share_id: "share-late".into(),
+                deadline_ms: now + 86_400_000,
+                state: "pending_hosted".into(),
+            },
+            s.owner(),
+            Some(&pm_late),
+        )?;
+    }
+
+    // Between Batch 1 and Batch 2: `host_late` signs out (disappears from directory).
+    let (d_hook, c_hook) = (dir.clone(), core.clone());
+    let root_key = core.state.root.to_string_lossy().into_owned();
+    push_test_hook("after_probe_batch", root_key, move || {
+        *d_hook.hosts_for_owner.lock() = vec![host_a];
+        super::set_hosted_probe_interval_for_test(
+            &c_hook.state.root,
+            Some(Duration::from_secs(600)),
+        );
+    });
+
+    super::set_hosted_probe_interval_for_test(&core.state.root, Some(Duration::from_millis(25)));
+    super::iroh_transport::schedule_hosted_fence_reconcile(&core);
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let failed = core
+            .state
+            .store
+            .lock()
+            .has_peer_event(&tid, "team-reply-expired:req-z-signout")?;
+        let gone = TeamSharingDb::open(&core.state.root, &core.state.host)?
+            .get_request_route("req-z-signout")?
+            .is_none();
+        if failed && gone {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "host signing out after Phase 1 was NOT detected on Batch 2 (failed={failed}, gone={gone}, seen_late={})",
+            seen_late.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        seen_late.load(Ordering::SeqCst),
+        0,
+        "Batch 2 Phase 1 must fail signed-out host_late via fresh directory lookup before dialing it"
+    );
+
+    end_via_signout(&dir, &core);
+    super::set_hosted_probe_interval_for_test(&core.state.root, None);
+    cleanup_core(&dir, &core);
+    srv_ep_a
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    srv_ep_late
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unregister_on_disable_retry_cancel_and_max_attempts() -> Result<()> {
+    assert!(!super::TeamSharingConfig::default().hosted_directory_enabled);
+    let dir = MockHostedDir::new("mock-unreg-dir");
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    dir.attach(&core, Some("sub-alice"));
+    super::set_hosted_probe_interval_for_test(&core.state.root, Some(Duration::from_millis(25)));
+
+    let enable = |c: &Core| -> Result<()> {
+        let mut cfg = c.state.config.lock().clone();
+        cfg.team_sharing.hosted_directory_enabled = true;
+        cfg.team_sharing.iroh_enabled = None;
+        cfg.shared_daemon.enabled = false;
+        crate::config::apply_for_test(c, cfg)
+    };
+    enable(&core)?;
+
+    // 1. Disabling hosted_directory_enabled retries transient failures and succeeds cleanly.
+    dir.unregister_fail_remaining.store(2, Ordering::SeqCst);
+    let mut cfg = core.state.config.lock().clone();
+    cfg.team_sharing.hosted_directory_enabled = false;
+    crate::config::apply_for_test(&core, cfg)?;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dir.unregister_calls.load(Ordering::SeqCst) < 3 {
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(dir.unregister_calls.load(Ordering::SeqCst), 3);
+
+    // 2. Enabling shared_daemon also triggers host unregistration cleanly.
+    enable(&core)?;
+    let before_shared = dir.unregister_calls.load(Ordering::SeqCst);
+    let mut cfg = core.state.config.lock().clone();
+    cfg.shared_daemon.enabled = true;
+    crate::config::apply_for_test(&core, cfg)?;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dir.unregister_calls.load(Ordering::SeqCst) < before_shared + 1 {
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3. Re-enable and session change cancel pending retries cleanly.
+    enable(&core)?;
+    dir.unregister_fail_remaining.store(100, Ordering::SeqCst);
+    let before_re = dir.unregister_calls.load(Ordering::SeqCst);
+    let (hit, go) = MockHostedDir::arm_gate(&dir.unregister_gate);
+    let mut cfg = core.state.config.lock().clone();
+    cfg.team_sharing.iroh_enabled = Some(false);
+    crate::config::apply_for_test(&core, cfg)?;
+    timeout(Duration::from_secs(5), hit.notified()).await?;
+    enable(&core)?;
+    go.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(dir.unregister_calls.load(Ordering::SeqCst), before_re + 1);
+
+    // Owner switch cancels retry cleanly too.
+    dir.unregister_fail_remaining.store(100, Ordering::SeqCst);
+    let before_sw = dir.unregister_calls.load(Ordering::SeqCst);
+    let (hit, go) = MockHostedDir::arm_gate(&dir.unregister_gate);
+    let mut cfg = core.state.config.lock().clone();
+    cfg.team_sharing.hosted_directory_enabled = false;
+    crate::config::apply_for_test(&core, cfg)?;
+    timeout(Duration::from_secs(5), hit.notified()).await?;
+    dir.set_owner(&core, Some("sub-bob"));
+    super::on_sign_in_changed(&core);
+    go.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(dir.unregister_calls.load(Ordering::SeqCst), before_sw + 1);
+
+    // 4. When an unbound directory already succeeded on attempt 0 and only the bound directory is
+    //    sleeping in backoff, `on_sign_in_changed` MUST abort the sleeping task immediately!
+    let unbound_dir = MockHostedDir::new("mock-unreg-unbound");
+    let _ = crate::modules::register(Arc::new(MockDirMod(unbound_dir)));
+    dir.set_owner(&core, Some("sub-alice"));
+    enable(&core)?;
+    super::set_hosted_probe_interval_for_test(&core.state.root, None);
+    dir.unregister_fail_remaining.store(100, Ordering::SeqCst);
+    let before_sleep = dir.unregister_calls.load(Ordering::SeqCst);
+    let mut cfg = core.state.config.lock().clone();
+    cfg.team_sharing.hosted_directory_enabled = false;
+    crate::config::apply_for_test(&core, cfg)?;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dir.unregister_calls.load(Ordering::SeqCst) < before_sleep + 1 {
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while super::HOSTED_UNREGISTER_TASKS
+        .lock()
+        .get(&core.state.root)
+        .is_some_and(|(_, _, s)| s.len() != 1)
+    {
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    dir.set_owner(&core, Some("sub-bob"));
+    super::on_sign_in_changed(&core);
+    assert!(
+        !super::HOSTED_UNREGISTER_TASKS
+            .lock()
+            .contains_key(&core.state.root),
+        "on_sign_in_changed must abort sleeping retry task once remaining bound dirs change session"
+    );
+
+    // 5. Persistent failure terminates at MAX_UNREGISTER_ATTEMPTS (10).
+    dir.set_owner(&core, Some("sub-alice"));
+    super::set_hosted_probe_interval_for_test(&core.state.root, Some(Duration::from_millis(25)));
+    enable(&core)?;
+    dir.unregister_fail_remaining.store(100, Ordering::SeqCst);
+    let before_cap = dir.unregister_calls.load(Ordering::SeqCst);
+    let mut cfg = core.state.config.lock().clone();
+    cfg.team_sharing.hosted_directory_enabled = false;
+    crate::config::apply_for_test(&core, cfg)?;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dir.unregister_calls.load(Ordering::SeqCst) < before_cap + super::MAX_UNREGISTER_ATTEMPTS
+    {
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        dir.unregister_calls.load(Ordering::SeqCst),
+        before_cap + super::MAX_UNREGISTER_ATTEMPTS
+    );
+
+    super::set_hosted_probe_interval_for_test(&core.state.root, None);
+    cleanup_core(&dir, &core);
+    Ok(())
+}
+
+/// Shared harness for PR D unreachable-note tests: Alice accepts Bob's hosted request,
+/// then Alice's registered host can be taken offline (`addrs: []`) and brought back online
+/// on the exact same `SecretKey` / `EndpointId`.
+async fn setup_hosted_unreachable_pair(
+    dir_id: &'static str,
+    req_id: &str,
+) -> Result<(
+    Arc<MockHostedDir>,
+    tempfile::TempDir,
+    Core,
+    String,
+    String,
+    tempfile::TempDir,
+    Core,
+    String,
+    Arc<HostedSession>,
+    SecretKey,
+    Endpoint,
+    Endpoint,
+    i64,
+)> {
+    assert!(!super::TeamSharingConfig::default().hosted_directory_enabled);
+    let dir = MockHostedDir::new(dir_id);
+    let _ = crate::modules::register(Arc::new(MockDirMod(dir.clone())));
+    let (ta, core_a, tid_a, _, share_id, _sa) = setup_hosted_core(&dir, "sub-alice").await?;
+    let (tb, core_b, tid_b, _, _, s_b) = setup_hosted_core(&dir, "sub-bob").await?;
+    let sk_a = SecretKey::generate();
+    let srv_ep =
+        Endpoint::bind(loopback_options(sk_a.clone()).protocol(TeamProtocol::for_core(&core_a)))
+            .await?;
+    let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let tr_b = loopback_transport(&core_b, &cli_ep);
+    let peer_a = srv_ep.id().to_string();
+    *dir.hosts_for_owner.lock() = vec![DirectoryHost {
+        host_id: core_a.state.host.clone(),
+        host_name: "Alice Mac".into(),
+        endpoint_id: peer_a.clone(),
+        relays: Vec::new(),
+        addrs: vec![ep_addr_str(&srv_ep)],
+        applied_version: 5,
+        last_seen_at_ms: chrono::Utc::now().timestamp_millis(),
+    }];
+    core_a.state.store.lock().conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.queuePaused',json('true')) WHERE id=?1",
+        [&tid_a],
+    )?;
+    let route = RemoteRoute {
+        namespace: format!("dir:{}", dir.id),
+        root_share_id: share_id.clone(),
+        version: 5,
+        object_kind: "thread".into(),
+        object_id: tid_a.clone(),
+        owner_id: "sub-alice".into(),
+        host_id: core_a.state.host.clone(),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+    };
+    let _ = tr_b
+        .warp_send(
+            &route,
+            &tid_b,
+            req_id,
+            ExternalContextKind::Request,
+            "waiting on teammate",
+        )
+        .await?;
+    let deadline_ms = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+        .get_request_route(req_id)?
+        .context("pending_hosted route missing")?
+        .deadline_ms;
+    Ok((
+        dir,
+        ta,
+        core_a,
+        tid_a,
+        share_id,
+        tb,
+        core_b,
+        tid_b,
+        s_b,
+        sk_a,
+        srv_ep,
+        cli_ep,
+        deadline_ms,
+    ))
+}
+
+async fn hosted_wait_for(core: &Core, req_id: &str) -> Result<Option<serde_json::Value>> {
+    let views = crate::link::tail::views(core).await?;
+    Ok(views["hostedRequests"].as_array().and_then(|arr| {
+        arr.iter()
+            .find(|r| r["id"].as_str() == Some(req_id))
+            .cloned()
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unreachable_note_appears_after_window_and_respects_account_boundaries() -> Result<()>
+{
+    let req_id = "prd-unreach-appears";
+    let (dir, _ta, core_a, _tid_a, _sh, _tb, core_b, tid_b, _sb, _sk_a, srv_ep, cli_ep, _) =
+        setup_hosted_unreachable_pair("prd-unreach-appears-dir", req_id).await?;
+
+    // Healthy waiting request has no unreachableSince note.
+    let initial = hosted_wait_for(&core_b, req_id)
+        .await?
+        .context("views.hostedRequests must surface waiting hosted request")?;
+    assert_eq!(initial["callerId"].as_str(), Some(tid_b.as_str()));
+    assert!(
+        initial.get("unreachableSince").is_none() || initial["unreachableSince"].is_null(),
+        "healthy waiting request must not carry unreachableSince: {initial}"
+    );
+
+    // Take Alice's host completely offline while keeping it registered in the directory
+    // (real QUIC connect timeout path).
+    srv_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "offline"))
+        .await;
+
+    // First probe records unreachable_since without showing the note; once the threshold
+    // elapses on a follow-up unreachable probe, views surfaces RFC3339 `unreachableSince`.
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, Some(Duration::from_millis(60)));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(30);
+    let since = loop {
+        if let Some(w) = hosted_wait_for(&core_b, req_id).await?
+            && let Some(s) = w["unreachableSince"].as_str()
+        {
+            break s.to_owned();
+        }
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "unreachableSince did not appear in views.hostedRequests after unreachable window (probe_calls={})",
+            dir.probe_calls.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&since).is_ok(),
+        "unreachableSince must be a valid RFC3339 timestamp: {since}"
+    );
+
+    // Cross-account & session boundaries: sign-out, account switch, and disabled gate MUST NOT leak.
+    dir.set_owner(&core_b, None);
+    let _ = sync_hosted_session(&core_b);
+    assert!(
+        hosted_wait_for(&core_b, req_id).await?.is_none(),
+        "signed-out session must never show previous account's waiting request or unreachable note"
+    );
+
+    dir.set_owner(&core_b, Some("sub-carol"));
+    let _ = sync_hosted_session(&core_b);
+    assert!(
+        hosted_wait_for(&core_b, req_id).await?.is_none(),
+        "different account must never see Bob's waiting request or unreachable timestamp"
+    );
+
+    // Restore Bob -> fresh session shows Bob's pending request without carrying stale
+    // unreachable state from the prior sign-in epoch; disabling hosted_directory_enabled hides it.
+    dir.set_owner(&core_b, Some("sub-bob"));
+    let _ = sync_hosted_session(&core_b);
+    let restored = hosted_wait_for(&core_b, req_id)
+        .await?
+        .context("returning to Bob's account should show his pending hosted request")?;
+    assert!(
+        restored.get("unreachableSince").is_none() || restored["unreachableSince"].is_null(),
+        "fresh sign-in epoch must not carry stale unreachableSince from prior session: {restored}"
+    );
+    let mut cfg = core_b.state.config.lock().clone();
+    cfg.team_sharing.hosted_directory_enabled = false;
+    crate::config::apply_for_test(&core_b, cfg)?;
+    assert!(
+        hosted_wait_for(&core_b, req_id).await?.is_none(),
+        "disabling hosted_directory_enabled must hide hosted request waits"
+    );
+
+    end_via_signout(&dir, &core_b);
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+    cleanup_core(&dir, &core_b);
+    cleanup_core(&dir, &core_a);
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unreachable_note_disappears_when_host_answers_again() -> Result<()> {
+    let req_id = "prd-unreach-clears";
+    let (dir, _ta, core_a, tid_a, share_id, _tb, core_b, _tid_b, s_b, sk_a, srv_ep, cli_ep, _) =
+        setup_hosted_unreachable_pair("prd-unreach-clears-dir", req_id).await?;
+    let peer_a = srv_ep.id().to_string();
+
+    srv_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "offline"))
+        .await;
+    // Fast-refusing endpoint on the same SecretKey (no TEAM_ALPN) exercises immediate dial refusal.
+    let dead_ep = Endpoint::bind(loopback_options(sk_a.clone())).await?;
+    dir.hosts_for_owner.lock()[0].addrs = vec![ep_addr_str(&dead_ep)];
+
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, Some(Duration::from_millis(60)));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if hosted_wait_for(&core_b, req_id)
+            .await?
+            .and_then(|w| w["unreachableSince"].as_str().map(str::to_owned))
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "unreachableSince did not appear before recovery"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Bring Alice's host back online with the same EndpointId and updated address.
+    dead_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "restart"))
+        .await;
+    let srv_ep2 =
+        Endpoint::bind(loopback_options(sk_a).protocol(TeamProtocol::for_core(&core_a))).await?;
+    assert_eq!(srv_ep2.id().to_string(), peer_a);
+    dir.hosts_for_owner.lock()[0].addrs = vec![ep_addr_str(&srv_ep2)];
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(w) = hosted_wait_for(&core_b, req_id).await?
+            && (w.get("unreachableSince").is_none() || w["unreachableSince"].is_null())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "unreachableSince did not clear after host answered RequestStatus again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Once the reply arrives, the waiting hosted request itself disappears.
+    let resp = deliver_result_idempotent(
+        &core_b,
+        &hosted_caller(peer_a),
+        Some(&s_b),
+        req_id,
+        &share_id,
+        &tid_a,
+        json!({ "text": "back online with the answer", "failed": false }),
+    )?;
+    assert!(matches!(resp, TeamResponse::ResultDelivered));
+    assert!(
+        hosted_wait_for(&core_b, req_id).await?.is_none(),
+        "completed hosted request must disappear from views.hostedRequests"
+    );
+
+    end_via_signout(&dir, &core_b);
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+    cleanup_core(&dir, &core_b);
+    cleanup_core(&dir, &core_a);
+    srv_ep2
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unreachable_note_never_alters_retry_cadence_or_24h_expiry() -> Result<()> {
+    let req_id = "prd-unreach-invariants";
+    let (
+        dir,
+        _ta,
+        core_a,
+        _tid_a,
+        _sh,
+        _tb,
+        core_b,
+        tid_b,
+        _sb,
+        sk_a,
+        srv_ep,
+        cli_ep,
+        orig_deadline_ms,
+    ) = setup_hosted_unreachable_pair("prd-unreach-invariants-dir", req_id).await?;
+
+    // Verify original deadline matches the untouched 24h backstop (~86_400_000 ms from now).
+    let now_before = chrono::Utc::now().timestamp_millis();
+    let remaining_ms = orig_deadline_ms - now_before;
+    assert!(
+        (86_300_000..=86_400_000).contains(&remaining_ms),
+        "expected untouched 24h REQUEST_ROUTE_TTL_MS deadline, got remaining_ms={remaining_ms}"
+    );
+
+    srv_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "offline"))
+        .await;
+    let dead_ep = Endpoint::bind(loopback_options(sk_a)).await?;
+    dir.hosts_for_owner.lock()[0].addrs = vec![ep_addr_str(&dead_ep)];
+
+    let probe_interval = Duration::from_millis(80);
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, Some(probe_interval));
+
+    // Wait for the unreachable note to become active.
+    let dl = tokio::time::Instant::now() + Duration::from_secs(6);
+    let first_since = loop {
+        if let Some(w) = hosted_wait_for(&core_b, req_id).await?
+            && let Some(s) = w["unreachableSince"].as_str()
+        {
+            break s.to_owned();
+        }
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "unreachableSince did not surface while unreachable"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Observe 3 additional probe passes while unreachable and verify:
+    // 1. Probes continue at the unchanged cadence (not stopped, not hot-looping).
+    // 2. `unreachableSince` stays pinned to the first unreachable timestamp.
+    // 3. `deadline_ms` is byte-for-byte unchanged, route stays `pending_hosted`, and no failure event exists.
+    let calls_at_note = dir.probe_calls.load(Ordering::SeqCst);
+    let t0 = tokio::time::Instant::now();
+    let dl = t0 + Duration::from_secs(4);
+    while dir.probe_calls.load(Ordering::SeqCst) < calls_at_note + 3 {
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "probes stopped retrying while unreachable"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= probe_interval * 2,
+        "unreachable note must not accelerate probe cadence into a tight loop (3 passes took {elapsed:?})"
+    );
+
+    let after = hosted_wait_for(&core_b, req_id)
+        .await?
+        .context("request must stay in views.hostedRequests while unreachable")?;
+    assert_eq!(
+        after["unreachableSince"].as_str(),
+        Some(first_since.as_str()),
+        "subsequent unreachable probes must keep the original unreachableSince timestamp"
+    );
+
+    let rt = TeamSharingDb::open(&core_b.state.root, &core_b.state.host)?
+        .get_request_route(req_id)?
+        .context("unreachable note must never delete pending_hosted route")?;
+    assert_eq!(rt.state, "pending_hosted");
+    assert_eq!(
+        rt.deadline_ms, orig_deadline_ms,
+        "unreachable note must NEVER alter the 24h REQUEST_ROUTE_TTL_MS expiry backstop"
+    );
+    assert!(
+        !core_b
+            .state
+            .store
+            .lock()
+            .has_peer_event(&tid_b, &format!("team-reply-expired:{req_id}"))?,
+        "unreachable note must NEVER fail the request"
+    );
+
+    end_via_signout(&dir, &core_b);
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+    cleanup_core(&dir, &core_b);
+    cleanup_core(&dir, &core_a);
+    dead_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unreachable_note_clears_on_expired_attestation_even_if_refresh_fails() -> Result<()>
+{
+    let req_id = "prd-unreach-exp-refresh-fail";
+    let (dir, _ta, core_a, _tid_a, _share_id, _tb, core_b, _tid_b, _s_b, sk_a, srv_ep, cli_ep, _) =
+        setup_hosted_unreachable_pair("prd-unreach-exp-refresh-fail-dir", req_id).await?;
+    let peer_a = srv_ep.id().to_string();
+
+    // Take Alice's host offline until the unreachable note appears.
+    srv_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "offline"))
+        .await;
+    let dead_ep = Endpoint::bind(loopback_options(sk_a.clone())).await?;
+    dir.hosts_for_owner.lock()[0].addrs = vec![ep_addr_str(&dead_ep)];
+
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, Some(Duration::from_millis(60)));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if hosted_wait_for(&core_b, req_id)
+            .await?
+            .and_then(|w| w["unreachableSince"].as_str().map(str::to_owned))
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "unreachableSince did not appear before recovery"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Bring Alice's host back online, make the first RequestStatus reply with
+    // `attestation_expired`, and fail the subsequent forced credential refresh.
+    dead_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "restart"))
+        .await;
+    let srv_ep2 =
+        Endpoint::bind(loopback_options(sk_a).protocol(TeamProtocol::for_core(&core_a))).await?;
+    assert_eq!(srv_ep2.id().to_string(), peer_a);
+    *dir.expired_once.lock() = true;
+    dir.fail_on_remint.store(true, Ordering::SeqCst);
+    dir.hosts_for_owner.lock()[0].addrs = vec![ep_addr_str(&srv_ep2)];
+
+    // Wait until the forced credential refresh (`attempt == 1`) actually executed and returned Err
+    // (`failed_mints >= 1`). Deadline exceeds STEP_DEADLINE (10 s) so a probe straddling
+    // `dead_ep.close()` cannot blow the wait under parallel CI load.
+    let dl = tokio::time::Instant::now() + Duration::from_secs(15);
+    while dir.failed_mints.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "probe did not execute failed forced credential refresh after attestation_expired"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let wait = hosted_wait_for(&core_b, req_id)
+        .await?
+        .context("request must still be pending in views.hostedRequests")?;
+    assert!(
+        wait.get("unreachableSince").is_none() || wait["unreachableSince"].is_null(),
+        "unreachableSince must clear on the first attestation_expired answer even when forced credential refresh fails (got: {wait})"
+    );
+
+    end_via_signout(&dir, &core_b);
+    super::set_hosted_probe_interval_for_test(&core_b.state.root, None);
+    cleanup_core(&dir, &core_b);
+    cleanup_core(&dir, &core_a);
+    srv_ep2
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
+    cli_ep
+        .close(Close::new(river_pilot_net::CloseCode::CANCELLED, "done"))
+        .await;
     Ok(())
 }

@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { ThreadTooltip, useThreadTooltips } from './ThreadTooltip';
 import { OpenThread, ThreadTitles } from './hooks';
 import { ThreadReference } from './ThreadReference';
-import type { OutstandingRequest, Status, WaitingFor } from './types';
+import { Timestamp, localTimestamp } from './Timestamp';
+import type { HostedRequestWait, OutstandingRequest, Status, WaitingFor } from './types';
 
 export type WaitState = 'queued' | 'active' | 'question';
 
@@ -169,5 +170,32 @@ export const ThreadWaits = memo(function ThreadWaits({
           )),
         )}
     </details>
+  );
+});
+
+/** Waiting outgoing requests to teammates, with a plain note when the other computer has not answered. */
+export const HostedWaits = memo(function HostedWaits({
+  requests,
+}: {
+  requests: readonly HostedRequestWait[];
+}) {
+  if (!requests.length) return null;
+  const heading =
+    requests.length === 1
+      ? 'Waiting on a teammate’s reply'
+      : `Waiting on ${requests.length} teammate replies`;
+  return (
+    <div className="hosted-waits trace" role="status">
+      <strong className="shimmer">{heading}</strong>
+      {requests.map(
+        (r) =>
+          localTimestamp(r.unreachableSince, 'time') && (
+            <p className="hosted-wait-note" key={r.id}>
+              Can&apos;t reach the other computer since{' '}
+              <Timestamp at={r.unreachableSince} format="time" />. Still trying.
+            </p>
+          ),
+      )}
+    </div>
   );
 });

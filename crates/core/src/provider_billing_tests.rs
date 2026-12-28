@@ -613,6 +613,7 @@ async fn reads_free_plan_handles_dual_flags_explicit_null_effective_plan_and_bac
     let scope_key = crate::providers::session_scope_key("hosted");
     let (_, shared) = core.state.catalog.account_epoch_and_backoff(&scope_key);
     let _ = shared.record_rate_limit(
+        "m",
         0,
         Some(Duration::from_secs(5)),
         Duration::from_millis(50),

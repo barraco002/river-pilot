@@ -32,9 +32,9 @@ use river_pilot_harness::{
 use serde_json::{Value, json};
 use tokio::sync::{Barrier, mpsc, watch};
 
-fn say() -> Request {
+fn say(model: &str) -> Request {
     Request {
-        model: "m".into(),
+        model: model.into(),
         instructions: "sys".into(),
         input: vec![Item::user_text("hi")],
         tools: vec![],
@@ -126,7 +126,17 @@ async fn run_stream(
     anyhow::Result<river_pilot_harness::responses::Completion>,
     Vec<StreamEvent>,
 ) {
-    let request = say();
+    run_model(client, "m").await
+}
+
+async fn run_model(
+    client: &dyn ResponsesClient,
+    model: &str,
+) -> (
+    anyhow::Result<river_pilot_harness::responses::Completion>,
+    Vec<StreamEvent>,
+) {
+    let request = say(model);
     let (sink, mut rx) = mpsc::channel(256);
     let (result, events) = tokio::join!(client.stream(&request, sink), async move {
         let mut collected = Vec::new();
@@ -349,6 +359,7 @@ async fn account_concurrency_cap_with_12_parallel_agents_shares_backoff_without_
     );
     assert!(overflow_retries.iter().all(|retry| {
         retry.provider.as_deref() == Some("Example")
+            && retry.model.as_deref() == Some("m")
             && retry.busy_scope == Some(BusyScope::Account)
             && retry.rate_limited_since.is_some()
             && retry.max_attempts == 0
@@ -468,6 +479,7 @@ async fn account_rpm_cap_honors_retry_after_and_shares_backoff_across_parallel_a
         assert!(!retries.is_empty(), "sibling waited on shared backoff gate");
         assert!(retries.iter().all(|retry| {
             retry.provider.as_deref() == Some("Example")
+                && retry.model.as_deref() == Some("m")
                 && retry.busy_scope == Some(BusyScope::Account)
                 && retry.rate_limited_since.is_some()
         }));
@@ -817,7 +829,7 @@ async fn mid_stream_cut_into_service_paused_discards_partial_output_and_stops_wi
         let partial_tx = partial_tx.clone();
         let retry_tx = (!is_probe).then(|| sibling_retrying_tx.clone());
         tasks.push(tokio::spawn(async move {
-            let request = say();
+            let request = say("m");
             let (sink, mut rx) = mpsc::channel(256);
             let mut saw_partial = false;
             let mut saw_retry = false;
@@ -922,7 +934,26 @@ async fn mid_stream_sse_rate_limit_discards_partial_output_and_recovers() {
                 "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"partial\",\"delta\":\"partial\"}\n\n",
                 "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"busy\"}}}\n\n"
             ),
+            BusyScope::Model,
+        ),
+        (
+            "responses",
+            concat!(
+                "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"partial\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"partial\",\"delta\":\"partial\"}\n\n",
+                "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"account_rate_limit_exceeded\",\"message\":\"busy\"}}}\n\n"
+            ),
             BusyScope::Account,
+        ),
+        (
+            "messages",
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"partial\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"busy\"}}\n\n"
+            ),
+            BusyScope::Model,
         ),
         (
             "messages",
@@ -933,6 +964,32 @@ async fn mid_stream_sse_rate_limit_discards_partial_output_and_recovers() {
                 "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n"
             ),
             BusyScope::Service,
+        ),
+        (
+            "interactions",
+            concat!(
+                "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"partial\",\"status\":\"in_progress\"}}\n\n",
+                "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+                "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"partial\"}}\n\n",
+                "data: {\"event_type\":\"error\",\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"busy\"}}\n\n"
+            ),
+            BusyScope::Model,
+        ),
+        (
+            "chat",
+            concat!(
+                "data: {\"id\":\"partial\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"busy\"}}\n\n"
+            ),
+            BusyScope::Model,
+        ),
+        (
+            "chat",
+            concat!(
+                "data: {\"id\":\"partial\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"account_rate_limit_exceeded\",\"message\":\"busy\"}}\n\n"
+            ),
+            BusyScope::Account,
         ),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1084,10 +1141,10 @@ async fn stale_rate_limit_response_never_clears_a_newer_service_pause() {
         Duration::from_millis(50),
     ));
     // Two concurrent requests start in generation 0.
-    let Gate::Proceed { generation: gen_a } = shared.before_attempt() else {
+    let Gate::Proceed { generation: gen_a } = shared.before_attempt("m") else {
         panic!("expected Proceed");
     };
-    let Gate::Proceed { generation: gen_b } = shared.before_attempt() else {
+    let Gate::Proceed { generation: gen_b } = shared.before_attempt("m") else {
         panic!("expected Proceed");
     };
     assert_eq!((gen_a, gen_b), (0, 0));
@@ -1098,6 +1155,7 @@ async fn stale_rate_limit_response_never_clears_a_newer_service_pause() {
 
     // Request B's earlier 429 arrives milliseconds later with stale `gen_b = 0`.
     let outcome = shared.record_rate_limit(
+        "m",
         gen_b,
         Some(Duration::from_secs(5)),
         Duration::from_millis(50),
@@ -1116,7 +1174,7 @@ async fn stale_rate_limit_response_never_clears_a_newer_service_pause() {
         "stale 429 must not clear active pause cooldown"
     );
     assert!(matches!(
-        shared.before_attempt(),
+        shared.before_attempt("m"),
         Gate::Paused { ref message, refusal_generation: 1 } if message == "Inference is temporarily paused."
     ));
 
@@ -1451,4 +1509,210 @@ async fn short_and_malformed_retry_after_escalate_exponentially_across_all_clien
 
     futures_util::future::join_all(short_tasks).await;
     futures_util::future::join_all(malformed_tasks).await;
+}
+
+/// One account serving several models (as a hosted account does): a model
+/// that is rate limited holds back only its own callers. Another model on
+/// the same [`SharedBackoff`] sends at once, never waits on the busy gate or
+/// emits a busy retry status, and its success leaves the limited model's
+/// shared wait in place.
+#[tokio::test]
+async fn one_models_rate_limit_holds_back_no_other_model_on_the_account() {
+    let limited = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let limited = limited.clone();
+            let answered = answered.clone();
+            move |body: axum::body::Bytes| {
+                let limited = limited.clone();
+                let answered = answered.clone();
+                async move {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    if request["model"] == "gemini" {
+                        limited.fetch_add(1, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::RETRY_AFTER, "5")
+                            .body(Body::from(
+                                json!({
+                                    "error": {
+                                        "code": "rate_limited",
+                                        "message": "too many requests; retry shortly",
+                                        "retryable": true,
+                                        "retry_after_seconds": 5
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(completed_sse("responses")))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let shared = Arc::new(SharedBackoff::with_timings(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+    ));
+    let policy = RetryPolicy {
+        base_delay: Duration::from_millis(50),
+        rate_limit_window: Duration::from_secs(30),
+        ..RetryPolicy::default()
+    };
+    let client = |shared: &Arc<SharedBackoff>| {
+        build_client(
+            "responses",
+            base_url.clone(),
+            policy.clone(),
+            Some(shared.clone()),
+            Some("Example"),
+        )
+    };
+
+    let gemini = client(&shared);
+    let gemini_task = tokio::spawn(async move { run_model(gemini.as_ref(), "gemini").await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !shared.is_busy() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("gemini's rate limit started a shared wait");
+    // A sibling gemini caller waits on the same wave instead of sending.
+    let sibling = client(&shared);
+    let sibling_task = tokio::spawn(async move { run_model(sibling.as_ref(), "gemini").await });
+
+    for model in ["claude", "gpt"] {
+        let started = Instant::now();
+        let (result, events) = run_model(client(&shared).as_ref(), model).await;
+        result.unwrap_or_else(|error| panic!("{model}: {error:#}"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{model} did not wait out gemini's Retry-After"
+        );
+        assert!(
+            retries_of(&events).is_empty(),
+            "{model} emitted no busy retry status: {events:?}"
+        );
+    }
+    assert_eq!(answered.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        limited.load(Ordering::SeqCst),
+        1,
+        "gemini's callers share one wave without a retry storm"
+    );
+    assert!(
+        matches!(
+            shared.before_attempt("gemini"),
+            river_pilot_harness::backoff::Gate::Wait { .. }
+        ),
+        "other models' successes leave gemini's shared wait in place"
+    );
+    gemini_task.abort();
+    sibling_task.abort();
+}
+
+/// Vendor HTTP 429 rate limits report `BusyScope::Model` and carry the refused
+/// model ID across all four wire adapters, while explicit account-wide codes
+/// (`rate_limited` in the service-error shape and `account_rate_limit_exceeded`)
+/// preserve `BusyScope::Account`.
+#[tokio::test]
+async fn per_model_rate_limit_reports_model_scope_and_model_name_across_all_clients() {
+    for (api, body, expected_scope) in [
+        (
+            "responses",
+            json!({"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": "busy"}}),
+            BusyScope::Model,
+        ),
+        (
+            "messages",
+            json!({"type": "error", "error": {"type": "rate_limit_error", "message": "busy"}}),
+            BusyScope::Model,
+        ),
+        (
+            "interactions",
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "busy"}}),
+            BusyScope::Model,
+        ),
+        (
+            "chat",
+            json!({"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": "busy"}}),
+            BusyScope::Model,
+        ),
+        (
+            "responses",
+            json!({"error": {"code": "rate_limited", "message": "busy", "retryable": true, "retry_after_seconds": 0}}),
+            BusyScope::Account,
+        ),
+        (
+            "responses",
+            json!({"error": {"type": "rate_limit_error", "code": "account_rate_limit_exceeded", "message": "busy"}}),
+            BusyScope::Account,
+        ),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let api_owned = api.to_owned();
+        let body_text = body.to_string();
+        let app = Router::new().fallback({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                let api = api_owned.clone();
+                let body_text = body_text.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::RETRY_AFTER, "0")
+                            .body(Body::from(body_text))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(completed_sse(&api)))
+                        .unwrap()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let shared = Arc::new(SharedBackoff::with_timings(
+            Duration::from_secs(30),
+            Duration::from_millis(5),
+        ));
+        let policy = RetryPolicy {
+            base_delay: Duration::from_millis(5),
+            rate_limit_window: Duration::from_secs(10),
+            ..RetryPolicy::default()
+        };
+        let client = build_client(api, base_url, policy, Some(shared), Some("Example"));
+        let (res, events) = run_model(client.as_ref(), "gemini-2.5-pro").await;
+        res.unwrap_or_else(|e| panic!("{api}: {e:#}"));
+        let retries = retries_of(&events);
+        assert_eq!(retries.len(), 1, "{api}: {retries:?}");
+        assert_eq!(retries[0].busy_scope, Some(expected_scope), "{api}");
+        assert_eq!(
+            retries[0].model.as_deref(),
+            Some("gemini-2.5-pro"),
+            "{api}: retry must carry the refused model ID"
+        );
+        assert_eq!(retries[0].provider.as_deref(), Some("Example"), "{api}");
+    }
 }

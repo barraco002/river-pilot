@@ -2712,6 +2712,7 @@ fn give_live_state(store: &mut Store, id: &str) -> Result<()> {
         unreachable_since: None,
         rate_limited_since: None,
         provider: None,
+        model: None,
         busy_scope: None,
     });
     thread.nudge = Some(crate::model::Nudge {
@@ -6216,4 +6217,37 @@ fn pr_context_projects_only_urls_using_indexes_and_ignores_non_string_urls() -> 
         crate::pr_report::PrContext::Known(vec!["https://github.com/acme/repo/pull/11".into(),])
     );
     Ok(())
+}
+
+#[test]
+fn thread_retry_round_trips_model_busy_scope_and_ignores_unknown_scope() {
+    use river_pilot_harness::BusyScope;
+
+    let retry = crate::model::ThreadRetry {
+        attempt: 1,
+        max_attempts: 0,
+        retry_at: "2026-12-28T05:00:12Z".into(),
+        reason: "rate limited".into(),
+        unreachable_since: None,
+        rate_limited_since: Some("2026-12-28T05:00:00Z".into()),
+        provider: Some("Example".into()),
+        model: Some("gemini-2.5-pro".into()),
+        busy_scope: Some(BusyScope::Model),
+    };
+    let json = serde_json::to_value(&retry).unwrap();
+    assert_eq!(json["model"], "gemini-2.5-pro");
+    assert_eq!(json["busyScope"], "model");
+    let decoded: crate::model::ThreadRetry = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, retry);
+
+    let future: crate::model::ThreadRetry = serde_json::from_value(serde_json::json!({
+        "attempt": 1,
+        "maxAttempts": 0,
+        "retryAt": "2026-12-28T05:00:12Z",
+        "reason": "rate limited",
+        "busyScope": "future_scope"
+    }))
+    .unwrap();
+    assert_eq!(future.busy_scope, None);
+    assert_eq!(future.model, None);
 }

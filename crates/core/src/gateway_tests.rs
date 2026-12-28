@@ -670,6 +670,7 @@ async fn a_call_that_gets_through_after_an_outage_asks_for_the_rest() -> Result<
                 unreachable_since: Some(std::time::SystemTime::now()),
                 rate_limited_since: None,
                 provider: None,
+                model: None,
                 busy_scope: None,
             };
             session

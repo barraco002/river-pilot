@@ -181,6 +181,7 @@ impl State {
         }
         store.set_nudge_after_secs(config.nudge.after_secs())?;
         store.ticks = config.ticks.clone();
+        rustls_provider::set_http1_only(config.http.http1_only);
         let agent = Arc::new(Agent::with_delivery_wait(
             config.worktree_timeout.setup_wait(),
         ));
@@ -554,6 +555,7 @@ impl Core {
                     }
                     crate::team_sharing::sync_hosted_session(&core);
                     crate::team_sharing::sync_directory_reconcile_worker(&core);
+                    crate::team_sharing::on_sign_in_changed(&core);
                     let changed = crate::providers::sync_session_source(&core, account, || {
                         match core.state.sign_ins.get(account) {
                             Ok(session) => session.source_revision(),
@@ -1276,9 +1278,15 @@ async fn model_list(
                     .as_str()
                     .and_then(|id| crate::provider::split(&config.providers, id))
                 {
-                    model["nextMessage"] =
-                        crate::next_message::offered(config, &catalog.accounts, provider, id)
-                            .into();
+                    // Older pickers show only fast choices and don't explain the cost
+                    // of other models. Keep their flag narrow in mixed-version sessions.
+                    let offered =
+                        crate::next_message::offered(config, &catalog.accounts, provider, id);
+                    let recommended = offered && crate::next_message::fast_model(id);
+                    model["nextMessage"] = recommended.into();
+                    if offered && !recommended {
+                        model["nextMessageCompatible"] = true.into();
+                    }
                 }
                 if model.get("defaultContextWindow").is_some()
                     && let Some(id) = model["id"].as_str()
@@ -1634,7 +1642,7 @@ pub fn is_deployment_handle(id: &str) -> bool {
 /// text turn. Lyria makes music and Nano Banana draws. Gemini Omni is made
 /// for video and takes neither system instructions nor function calls,
 /// which every turn sends.
-fn excluded_family(id: &str) -> bool {
+pub(crate) fn excluded_family(id: &str) -> bool {
     const EXCLUDED_FAMILIES: [&str; 15] = [
         "audio",
         "babbage",

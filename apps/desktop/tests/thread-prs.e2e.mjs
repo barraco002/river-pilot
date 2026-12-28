@@ -211,7 +211,13 @@ describe('Thread PRs side panel', () => {
 
     // Click merged infra#92 -> inspector shows title, branch, Merged status pill, and strictly NO Detach button.
     const infraRow = $('.thread-prs-row[data-pr-url="https://github.com/acme/infra/pull/92"]');
-    await infraRow.click();
+    // Hit the highlighted padding, not the title or a trailing action.
+    await browser.execute((row) => {
+      const wrap = row.closest('.thread-prs-row-wrap');
+      wrap.scrollIntoView({ block: 'nearest' });
+      const { left, top } = wrap.getBoundingClientRect();
+      document.elementFromPoint(left + 12, top + 3).click();
+    }, await infraRow);
     const inspectorText = await $('.thread-prs-inspector').getText();
     assert.ok(inspectorText.includes('Merged'), inspectorText);
     assert.ok(inspectorText.includes('Update soak-test PVC mount options'), inspectorText);

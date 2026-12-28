@@ -262,6 +262,61 @@
   min-width: 160px;
   max-width: 320px;
 }
+.completion-model {
+  position: relative;
+  grid-template-columns: minmax(0, 1fr) fit-content(55%);
+}
+.completion-model > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  max-width: 320px;
+}
+.completion-model > button span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.completion-options {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: 0 10px 30px var(--overlay);
+}
+.completion-options > input {
+  flex: none;
+}
+.completion-options [role='listbox'] {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.completion-options [role='option'],
+.completion-options [role='status'] {
+  padding: 6px 8px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.completion-options [data-active],
+.completion-options [role='option']:hover {
+  background: var(--hover);
+}
+.completion-options [aria-selected='true'] {
+  background: var(--selected);
+}
+.completion-options small {
+  margin-left: 8px;
+  color: var(--muted);
+}
 .settings-body .settings-label-stack {
   display: grid;
   gap: 2px;

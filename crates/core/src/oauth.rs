@@ -547,6 +547,14 @@ const ASK_AGAIN: Duration = Duration::from_secs(3600);
 const METADATA_TTL: Duration = Duration::from_secs(3600);
 /// An access token this close to expiring is refreshed first.
 const EXPIRY_MARGIN: u64 = 60;
+/// Per-attempt timeout for refresh token requests: kept under 30 s so a
+/// stalled attempt plus transient retries still finishes inside
+/// `refresh_wait` (60 s) and server replay windows.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Backoff delays before retrying a transient refresh failure (2 retries,
+/// 3 attempts total; worst case 3 * 15 s + 0.5 s + 1.5 s = 47 s < 60 s).
+const REFRESH_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(500), Duration::from_millis(1500)];
 
 /// Called with `(account, sign_in_epoch, ready)` whenever a sign-in changes.
 type Notify = Arc<dyn Fn(&str, u64, bool) + Send + Sync>;
@@ -591,6 +599,8 @@ struct Shared {
     updates: tokio::sync::watch::Sender<()>,
     notify: Mutex<Option<Notify>>,
     refresh_wait: Duration,
+    #[cfg(test)]
+    test_refresh_timing: Mutex<Option<(Duration, Duration, [Duration; 2])>>,
     #[cfg(test)]
     gates: Mutex<std::collections::HashMap<&'static str, Arc<Gate>>>,
 }
@@ -646,6 +656,16 @@ struct Inner {
     asked_again: Option<Instant>,
     /// No longer configured: its providers cannot use it.
     retired: bool,
+}
+
+impl Inner {
+    /// Whether this session is still active at `epoch` (and `generation`, when
+    /// given): not retired, signed out, reconfigured, or superseded.
+    fn is_current(&self, epoch: u64, generation: Option<u64>) -> bool {
+        !self.retired
+            && self.epoch == epoch
+            && generation.is_none_or(|generation| self.generation == generation)
+    }
 }
 
 struct Pending {
@@ -1029,6 +1049,8 @@ impl Session {
             notify: Mutex::new(None),
             refresh_wait: Duration::from_secs(60),
             #[cfg(test)]
+            test_refresh_timing: Mutex::default(),
+            #[cfg(test)]
             gates: Mutex::default(),
         })))
     }
@@ -1184,6 +1206,40 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn appeals_at(&self, page: &'static str) {
         *self.0.test_appeal_page.lock() = Some(page);
+    }
+
+    fn refresh_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some((wait, ..)) = *self.0.test_refresh_timing.lock() {
+            return wait;
+        }
+        self.0.refresh_wait
+    }
+
+    fn refresh_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some((_, timeout, _)) = *self.0.test_refresh_timing.lock() {
+            return timeout;
+        }
+        REFRESH_TIMEOUT
+    }
+
+    fn refresh_retry_delays(&self) -> [Duration; 2] {
+        #[cfg(test)]
+        if let Some((.., delays)) = *self.0.test_refresh_timing.lock() {
+            return delays;
+        }
+        REFRESH_RETRY_DELAYS
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_refresh_timing(
+        &self,
+        wait: Duration,
+        timeout: Duration,
+        retry_delays: [Duration; 2],
+    ) {
+        *self.0.test_refresh_timing.lock() = Some((wait, timeout, retry_delays));
     }
 
     pub fn set_notify(&self, notify: Notify) {
@@ -1425,7 +1481,7 @@ impl Remote {
             form.push((DEVICE, device));
         }
         let tokens = self
-            .token_request(&metadata.token_endpoint, &form)
+            .token_request(&metadata.token_endpoint, &form, None)
             .await
             .map_err(|error| match error {
                 TokenError::Refused { page }
@@ -2330,7 +2386,7 @@ impl Session {
     ) -> Result<()> {
         self.checkpoint("adopt:entered").await;
         let _refresh = tokio::time::timeout(
-            self.0.refresh_wait,
+            self.refresh_wait(),
             Arc::clone(&self.0.refresh).lock_owned(),
         )
         .await
@@ -2513,6 +2569,7 @@ impl Remote {
         &self,
         endpoint: &str,
         form: &[(&str, &str)],
+        timeout: Option<Duration>,
     ) -> Result<TokenResponse, TokenError> {
         let unreachable = || {
             TokenError::Transient(CredentialError::Unreachable {
@@ -2523,18 +2580,23 @@ impl Remote {
                 url: origin(endpoint),
             })
         };
-        let response = self
+        let mut request = self
             .attach_user_agent(self.client.post(endpoint), endpoint)
-            .form(form)
-            .send()
-            .await
-            .map_err(|_| unreachable())?;
+            .form(form);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(|_| unreachable())?;
         let status = response.status();
         if status.is_success() {
-            return response.json().await.map_err(|_| {
-                TokenError::Transient(CredentialError::Unavailable {
-                    message: format!("{} sent an invalid token response", self.label()),
-                })
+            return response.json().await.map_err(|error| {
+                if error.is_timeout() {
+                    unreachable()
+                } else {
+                    TokenError::Transient(CredentialError::Unavailable {
+                        message: format!("{} sent an invalid token response", self.label()),
+                    })
+                }
             });
         }
         let html_content_type =
@@ -2814,10 +2876,25 @@ impl Session {
         }
         // A rotation whose answer was lost is asked again with the same
         // token: the server answers it with the same successor for a while.
-        let mut result = self.0.token_request(&metadata.token_endpoint, &form).await;
-        if matches!(result, Err(TokenError::Transient(_))) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            result = self.0.token_request(&metadata.token_endpoint, &form).await;
+        let timeout = self.refresh_timeout();
+        let mut result = self
+            .0
+            .token_request(&metadata.token_endpoint, &form, Some(timeout))
+            .await;
+        for delay in self.refresh_retry_delays() {
+            if !matches!(result, Err(TokenError::Transient(_)))
+                || !self.0.inner.lock().is_current(epoch, generation)
+            {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            if !self.0.inner.lock().is_current(epoch, generation) {
+                break;
+            }
+            result = self
+                .0
+                .token_request(&metadata.token_endpoint, &form, Some(timeout))
+                .await;
         }
         let stored = match result {
             Ok(tokens) => {
@@ -2861,9 +2938,18 @@ impl Session {
         current.requires_reauth = true;
         let appeal = self.0.appeal_page(&current.issuer, &current.client_id);
         current.explained = appeal.is_some();
-        let kept = self.save(epoch, generation, current, Write::Renewal);
+        current.epoch = epoch;
+        let kept = self.save(epoch, generation, current.clone(), Write::Renewal);
         if let Err(error) = kept.await {
             warn!(account = %self.0.account, error = %format!("{error:#}"), "saving that a session ended failed");
+            // Keep the reauth state in memory when the session has not been
+            // superseded so an unwritable disk cannot cause invalid_grant loops.
+            let mut inner = self.0.inner.lock();
+            if inner.is_current(epoch, generation) {
+                inner.credentials = Some(current);
+                inner.unreadable = None;
+                inner.error = None;
+            }
         }
         self.changed();
     }
@@ -2962,7 +3048,7 @@ impl SessionAuth for Session {
         let rejected = rejected.map(str::to_owned);
         Box::pin(async move {
             let refresh = tokio::time::timeout(
-                session.0.refresh_wait,
+                session.refresh_wait(),
                 Arc::clone(&session.0.refresh).lock_owned(),
             )
             .await
@@ -3070,7 +3156,7 @@ impl SessionAuth for PinnedAuth {
         let rejected = rejected.map(str::to_owned);
         Box::pin(async move {
             let refresh = tokio::time::timeout(
-                session.0.refresh_wait,
+                session.refresh_wait(),
                 Arc::clone(&session.0.refresh).lock_owned(),
             )
             .await

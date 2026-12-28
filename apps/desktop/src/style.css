@@ -3600,6 +3600,15 @@ a.pr-status-token:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.hosted-waits {
+  padding: 2px 0 6px 16px;
+}
+.hosted-wait-note {
+  margin: 4px 0 0;
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.45;
+}
 /* Outgoing peer replies sit directly on the canvas like assistant replies,
    headed by a quiet attribution hairline instead of a collapsed speech bubble. */
 .message.peer.peer-reply {

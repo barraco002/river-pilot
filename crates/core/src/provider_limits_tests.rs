@@ -746,6 +746,7 @@ async fn refusals_and_shared_backoff_leave_usage_limit_meters_unaffected() {
     let scope_key = crate::providers::session_scope_key(&account);
     let (_, shared) = core.state.catalog.account_epoch_and_backoff(&scope_key);
     let _ = shared.record_rate_limit(
+        "m",
         0,
         Some(Duration::from_secs(5)),
         Duration::from_millis(50),
@@ -762,7 +763,7 @@ async fn refusals_and_shared_backoff_leave_usage_limit_meters_unaffected() {
     );
 
     // 3. Once backoff clears, the 5h/7d meters read back unchanged.
-    shared.record_success(1);
+    shared.record_success("m", 1);
     let after = read_all_in(&core, &presets).await;
     assert_eq!(after.limits, baseline.limits);
     assert!(after.transient.is_empty());

@@ -1,4 +1,4 @@
-import { applyPalette, currentPalette } from './colorTheme';
+import { applyPalette, currentPalette, paletteForcedMode } from './colorTheme';
 import { invoke } from '@tauri-apps/api/core';
 import { probeSimulators } from './simulatorAvailable';
 import { guardFileDrops } from './dropGuard';
@@ -109,8 +109,11 @@ export async function bootstrap(
   // Before the window is revealed, and whether or not the app mounts.
   guardFileDrops();
   const saved = localStorage.getItem('river-pilot-theme');
-  const dark =
-    saved === 'dark' || (saved !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+  const initialPalette = currentPalette();
+  const forcedMode = paletteForcedMode(initialPalette);
+  const dark = forcedMode
+    ? forcedMode === 'dark'
+    : saved === 'dark' || (saved !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   // Only macOS draws its window controls over the title bar.
   const platform = navigator.platform.toLowerCase();

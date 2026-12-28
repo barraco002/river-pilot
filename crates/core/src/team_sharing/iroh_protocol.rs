@@ -144,6 +144,12 @@ pub enum TeamRequest {
         thread_id: String,
         payload: Value,
     },
+    RequestStatus {
+        share_id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -171,6 +177,9 @@ pub enum TeamResponse {
         queued_id: String,
     },
     ResultDelivered,
+    RequestStatus {
+        status: String,
+    },
     Error {
         code: String,
         message: String,
@@ -1133,10 +1142,79 @@ pub(super) fn dispatch_rpc(
             &thread_id,
             payload,
         )?,
+        TeamRequest::RequestStatus {
+            share_id,
+            request_id,
+            thread_id,
+        } => request_status_for_caller(
+            c,
+            caller,
+            hosted.map(Arc::as_ref),
+            &share_id,
+            &request_id,
+            thread_id.as_deref(),
+        )?,
         TeamRequest::Hello { .. } | TeamRequest::Pair { .. } => {
             err_resp("bad_request", "Unexpected handshake frame")
         }
     })
+}
+
+fn request_status_for_caller(
+    c: &Core,
+    caller: &ExternalCallerIdentity,
+    hosted: Option<&HostedSession>,
+    share_id: &str,
+    request_id: &str,
+    thread_id: Option<&str>,
+) -> Result<TeamResponse> {
+    let Some(session) = hosted.filter(|s| s.is_live()) else {
+        return Ok(err_resp("revoked", "Hosted session ended"));
+    };
+    let cfg = c.state.config.lock().team_sharing;
+    if cfg.iroh_enabled == Some(false) || !cfg.hosted_directory_enabled {
+        return Ok(deny_resp(AuthDenyReason::SharingOff));
+    }
+    let resp = |s: &str| {
+        Ok(TeamResponse::RequestStatus {
+            status: s.to_owned(),
+        })
+    };
+    let Some(db) = TeamSharingDb::open_if_exists_read_only(&c.state.root)? else {
+        return resp("unknown");
+    };
+    if db.directory_policy_freshness_error()?.is_some() {
+        return Ok(deny_resp(AuthDenyReason::SharingOff));
+    }
+    let Some(sh) = db.get_share(share_id)?.filter(|sh| {
+        sh.audience_kind != super::AudienceKind::Peers && super::share_admits_caller(sh, caller)
+    }) else {
+        return resp("unknown");
+    };
+    let ids = db.share_ids_with_aliases(share_id)?;
+    let tid = if sh.target_kind == super::ShareTargetKind::Thread {
+        Some(sh.target_id.as_str())
+    } else {
+        thread_id.map(str::trim).filter(|s| !s.is_empty())
+    };
+    let st = c.state.reader.lock();
+    if !session.is_live() {
+        return Ok(err_resp("revoked", "Hosted session ended"));
+    }
+    if let Some((s, mtid)) = st.external_request_status(
+        &caller.peer_id,
+        caller.email.as_deref(),
+        &ids,
+        request_id,
+        tid,
+        session.owner(),
+    )? && let Some(t) = st.find_thread(&mtid)?
+        && super::auth::is_shareable_local_thread(&st, &t)?
+        && super::auth::share_covers_thread_with_ancestry(&st, &sh, &t)?
+    {
+        return resp(s);
+    }
+    resp("unknown")
 }
 
 pub(super) fn external_reply_peer_event(
@@ -1187,7 +1265,7 @@ pub(super) fn deliver_result_idempotent(
     payload: Value,
 ) -> Result<TeamResponse> {
     let metrics = shared_metrics(&c.state.root);
-    let (recipient, emitted) = {
+    let (recipient, emitted, emit_hosted) = {
         let _g = super::rpcs::lock_share_mutations();
         if hosted.is_some_and(|s| !s.is_live()) {
             inc(&metrics.deliver_result_rejected_auth);
@@ -1209,7 +1287,7 @@ pub(super) fn deliver_result_idempotent(
         // Check `delivered` before deadline so a retry after a lost ACK or failed wake recovers cleanly.
         if rt.state == "delivered" {
             inc(&metrics.deliver_result_idempotent_replay);
-            (rt.caller_thread_id, None)
+            (rt.caller_thread_id, None, false)
         } else {
             let was_hosted = rt.state == "pending_hosted";
             if was_hosted {
@@ -1252,6 +1330,7 @@ pub(super) fn deliver_result_idempotent(
                 return Ok(err_resp("bad_request", "Reply exceeds 64 KiB limit"));
             }
             let from = ev.from.clone();
+            let expired_id = format!("team-reply-expired:{request_id}");
             // Commit durably under FULL before marking route delivered so a power cut cannot
             // drop an acknowledged reply while leaving the route marked delivered.
             // Bind result before `match` so the `store` MutexGuard drops before lowering the fence.
@@ -1264,10 +1343,23 @@ pub(super) fn deliver_result_idempotent(
                     return Ok(err_resp("revoked", "Hosted session ended"));
                 }
                 store.with_durable_commit(|store| {
-                    store.insert_peer_event(&rt.caller_thread_id, &from, &ev)
+                    if store.has_peer_event(&rt.caller_thread_id, &expired_id)? {
+                        return Ok(false);
+                    }
+                    store.insert_peer_event(&rt.caller_thread_id, &from, &ev)?;
+                    Ok(true)
                 })
             };
             let emitted = match inserted {
+                Ok(false) => {
+                    let _ = db.delete_request_route(request_id);
+                    if was_hosted {
+                        super::lower_hosted_fence_if_idle(c, &db, now);
+                        super::iroh_transport::emit_hosted_waits_changed(c);
+                    }
+                    inc(&metrics.deliver_result_rejected_auth);
+                    return Ok(deny_resp(AuthDenyReason::PeerNotAdmitted));
+                }
                 Err(error) if error.is::<crate::store::Deleted>() => None,
                 inserted => {
                     inserted?;
@@ -1280,9 +1372,15 @@ pub(super) fn deliver_result_idempotent(
                 super::lower_hosted_fence_if_idle(c, &db, now);
             }
             inc(&metrics.deliver_result_delivered);
-            (rt.caller_thread_id, emitted)
+            (rt.caller_thread_id, emitted, was_hosted)
         }
     };
+    if emit_hosted {
+        if let Some(s) = hosted {
+            s.set_unreachable(request_id, None);
+        }
+        super::iroh_transport::emit_hosted_waits_changed(c);
+    }
     emit_and_wake_peer(
         c,
         &recipient,

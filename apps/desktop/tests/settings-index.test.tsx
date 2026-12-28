@@ -156,3 +156,22 @@ it('turns to a group chosen while it is open, ending a search', async () => {
   await show({ page: 'agent', group: 'Permissions' });
   expect(revealed()).toEqual(['Sidebar', 'Permissions']);
 });
+
+it('shows no Team settings page and makes no team directory status call in the public OSS build', async () => {
+  vi.mocked(backend).mockImplementation(async (method) => {
+    if (method === 'team.directory.status') {
+      return {
+        hostedDirectoryEnabled: false,
+        directories: [{ id: 'acme-team', eligible: true, enabled: false, available: false }],
+      };
+    }
+    return { models: [], errors: [], sounds: [] };
+  });
+  await show('general');
+  const navLabels = [...container.querySelectorAll('.settings-nav button')].map((b) =>
+    b.textContent?.trim(),
+  );
+  expect(navLabels).not.toContain('Team');
+  expect(container.querySelector('.settings-page[data-page="team"]')).toBeNull();
+  expect(vi.mocked(backend)).not.toHaveBeenCalledWith('team.directory.status', expect.anything());
+});

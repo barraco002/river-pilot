@@ -8705,3 +8705,406 @@ async fn refused_reservation_unwind_rearms_persistent_tick_and_preserves_delegat
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn directory_set_enabled_persists_preserves_other_fields_emits_event_and_enforces_auth()
+-> Result<()> {
+    assert!(
+        !TeamSharingConfig::default().hosted_directory_enabled,
+        "hostedDirectoryEnabled MUST remain false by default"
+    );
+    struct Capture(Arc<Mutex<Vec<(String, Value)>>>);
+    impl crate::app::Events for Capture {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+    }
+
+    let _phones_lock = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let core = crate::session_tests::core_with(root.path(), Arc::new(Capture(captured.clone())))?;
+    crate::phones::own_core_for_test(&core);
+    let cfg_path = crate::phones::test_config_file();
+    let initial = TeamSharingConfig {
+        iroh_enabled: Some(true),
+        hosted_directory_enabled: false,
+        require_approval: false,
+    };
+    initial.save(&cfg_path)?;
+    core.state.config.lock().team_sharing = initial;
+
+    let set_req = |enabled: bool| Request::Backend {
+        method: "team.directory.set_enabled".into(),
+        params: json!({ "enabled": enabled }),
+    };
+
+    // Auth guard: non-User actors and shared_client callers must be refused cleanly without mutating disk.
+    assert!(
+        handle_in_with_policy(
+            &core,
+            Actor::Peer("peer-1".into()),
+            set_req(true),
+            None,
+            CallPolicy::default(),
+        )
+        .await
+        .is_err(),
+        "Actor::Peer must be refused"
+    );
+    assert!(
+        handle_in_with_policy(
+            &core,
+            Actor::Agent("thread-1".into()),
+            set_req(true),
+            None,
+            CallPolicy::default(),
+        )
+        .await
+        .is_err(),
+        "Actor::Agent must be refused"
+    );
+    assert!(
+        crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            set_req(true),
+            None,
+            CallPolicy::default(),
+            true,
+        )
+        .await
+        .is_err(),
+        "shared_client must be refused"
+    );
+    assert_eq!(TeamSharingConfig::load(&cfg_path)?, initial);
+
+    // Local human enables hosted directory: writes team-sharing.toml preserving other fields, applies live, emits EVENT.
+    captured.lock().clear();
+    let on_resp = handle_in_with_policy(
+        &core,
+        Actor::User,
+        set_req(true),
+        None,
+        CallPolicy::default(),
+    )
+    .await?;
+    assert_eq!(on_resp["hostedDirectoryEnabled"], json!(true));
+    assert!(
+        core.state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled
+    );
+    assert_eq!(
+        TeamSharingConfig::load(&cfg_path)?,
+        TeamSharingConfig {
+            iroh_enabled: Some(true),
+            hosted_directory_enabled: true,
+            require_approval: false,
+        }
+    );
+    assert!(
+        captured.lock().iter().any(|(name, _)| name == EVENT),
+        "team.directory.set_enabled(true) must emit {EVENT}"
+    );
+
+    // Local human disables hosted directory: writes false, preserves other fields, emits EVENT.
+    captured.lock().clear();
+    let off_resp = handle_in_with_policy(
+        &core,
+        Actor::User,
+        set_req(false),
+        None,
+        CallPolicy::default(),
+    )
+    .await?;
+    assert_eq!(off_resp["hostedDirectoryEnabled"], json!(false));
+    assert!(
+        !core
+            .state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled
+    );
+    assert_eq!(TeamSharingConfig::load(&cfg_path)?, initial);
+    assert!(
+        captured.lock().iter().any(|(name, _)| name == EVENT),
+        "team.directory.set_enabled(false) must emit {EVENT}"
+    );
+
+    // Shared daemon mode refuses set_enabled cleanly.
+    core.state.config.lock().shared_daemon.enabled = true;
+    assert!(
+        handle_in_with_policy(
+            &core,
+            Actor::User,
+            set_req(true),
+            None,
+            CallPolicy::default(),
+        )
+        .await
+        .is_err(),
+        "shared daemon must refuse team.directory.set_enabled"
+    );
+    assert_eq!(TeamSharingConfig::load(&cfg_path)?, initial);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_set_enabled_keeps_disk_and_live_in_sync_on_save_and_emit_failures() -> Result<()>
+{
+    struct FailConfigEmit(Arc<Mutex<Vec<String>>>);
+    impl crate::app::Events for FailConfigEmit {
+        fn emit(&self, event: &str, _payload: Value) -> Result<()> {
+            if event == "river-pilot-config" {
+                anyhow::bail!("simulated river-pilot-config emit failure");
+            }
+            self.0.lock().push(event.to_owned());
+            Ok(())
+        }
+    }
+
+    struct StubDir(std::path::PathBuf);
+    impl crate::team_sharing::TeamDirectory for StubDir {
+        fn id(&self) -> &'static str {
+            "stub-set-enabled-dir"
+        }
+        fn is_available(&self, c: &Core) -> bool {
+            c.state.root == self.0 && c.state.config.lock().team_sharing.hosted_directory_enabled
+        }
+        fn owner_subject(&self, c: &Core) -> Option<Option<String>> {
+            (c.state.root == self.0).then(|| Some("sub-set-enabled".into()))
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a Core,
+        ) -> crate::team_sharing::BoxFuture<'a, Result<Vec<crate::team_sharing::DirectoryPeer>>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a Core,
+        ) -> crate::team_sharing::BoxFuture<'a, Result<Vec<crate::team_sharing::DirectoryShare>>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn resolve_owner_hosts<'a>(
+            &'a self,
+            _: &'a Core,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> crate::team_sharing::BoxFuture<'a, Result<Vec<crate::team_sharing::DirectoryHost>>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn mint_attestation<'a>(
+            &'a self,
+            _: &'a Core,
+            _: river_pilot_net::EndpointId,
+        ) -> crate::team_sharing::BoxFuture<'a, Result<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn verify_attestation<'a>(
+            &'a self,
+            _: &'a Core,
+            _: river_pilot_net::EndpointId,
+            _: &'a str,
+        ) -> crate::team_sharing::BoxFuture<
+            'a,
+            Result<Option<crate::team_sharing::VerifiedAttestation>>,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    struct StubDirMod(Arc<StubDir>);
+    impl crate::modules::ExtensionModule for StubDirMod {
+        fn id(&self) -> &'static str {
+            "stub-set-enabled-dir"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn crate::team_sharing::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let _phones_lock = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let emitted = Arc::new(Mutex::new(Vec::new()));
+    let core =
+        crate::session_tests::core_with(root.path(), Arc::new(FailConfigEmit(emitted.clone())))?;
+    crate::phones::own_core_for_test(&core);
+    let _ = crate::modules::register(Arc::new(StubDirMod(Arc::new(StubDir(
+        core.state.root.clone(),
+    )))));
+    let cfg_path = crate::phones::test_config_file();
+    let initial = TeamSharingConfig {
+        iroh_enabled: None,
+        hosted_directory_enabled: false,
+        require_approval: false,
+    };
+    initial.save(&cfg_path)?;
+    core.state.config.lock().team_sharing = initial;
+
+    let set_req = |enabled: bool| Request::Backend {
+        method: "team.directory.set_enabled".into(),
+        params: json!({ "enabled": enabled }),
+    };
+
+    // Part 1: Toggling hostedDirectoryEnabled must never leave disk and live state out of sync
+    // when an unrelated config broadcast step fails, and must synchronously apply HostedSession
+    // and endpoint reconfiguration (phones::configure_locked) without relying on a config watcher.
+    let core_key = Arc::as_ptr(&core.state) as usize;
+    crate::phones::CONFIGURED.lock().clear();
+    assert!(!super::team_iroh_wanted(&core));
+    let res = handle_in_with_policy(
+        &core,
+        Actor::User,
+        set_req(true),
+        None,
+        CallPolicy::default(),
+    )
+    .await;
+    let disk_after_emit_case = TeamSharingConfig::load(&cfg_path)?.hosted_directory_enabled;
+    let live_after_emit_case = core
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled;
+    assert_eq!(
+        disk_after_emit_case, live_after_emit_case,
+        "disk ({disk_after_emit_case}) and live ({live_after_emit_case}) hostedDirectoryEnabled must never diverge (res={res:?})"
+    );
+    assert!(
+        res.is_ok() && live_after_emit_case,
+        "infallible post-save transition must succeed with disk and live both true (res={res:?})"
+    );
+    assert!(
+        crate::phones::CONFIGURED.lock().contains(&core_key),
+        "set_enabled(true) must invoke phones::configure_locked synchronously"
+    );
+    assert!(
+        super::team_iroh_wanted(&core),
+        "set_enabled(true) with default iroh_enabled: None must want team Iroh endpoint"
+    );
+    let active_session = super::sync_hosted_session(&core)
+        .expect("hosted session must be active after set_enabled(true)");
+    assert!(active_session.is_live());
+
+    // Disabling must synchronously terminate the active HostedSession and reconfigure endpoints
+    // even with no config watcher and failing river-pilot-config emit.
+    crate::phones::CONFIGURED.lock().clear();
+    handle_in_with_policy(
+        &core,
+        Actor::User,
+        set_req(false),
+        None,
+        CallPolicy::default(),
+    )
+    .await?;
+    assert!(!TeamSharingConfig::load(&cfg_path)?.hosted_directory_enabled);
+    assert!(
+        !core
+            .state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled
+    );
+    assert!(
+        !active_session.is_live(),
+        "set_enabled(false) must synchronously terminate the active HostedSession without a config watcher"
+    );
+    assert!(
+        crate::phones::CONFIGURED.lock().contains(&core_key),
+        "set_enabled(false) must invoke phones::configure_locked synchronously"
+    );
+    assert!(!super::team_iroh_wanted(&core));
+
+    // Disk shared-daemon.toml enabled=true must also refuse set_enabled even before a watcher reload.
+    let shared_path = cfg_path.with_file_name("shared-daemon.toml");
+    fs_err::write(&shared_path, "enabled = true\n")?;
+    assert!(
+        handle_in_with_policy(
+            &core,
+            Actor::User,
+            set_req(true),
+            None,
+            CallPolicy::default(),
+        )
+        .await
+        .is_err(),
+        "disk shared-daemon.toml enabled=true must refuse set_enabled"
+    );
+    assert!(!TeamSharingConfig::load(&cfg_path)?.hosted_directory_enabled);
+    assert!(
+        !core
+            .state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled
+    );
+    fs_err::remove_file(&shared_path)?;
+
+    // Part 2: When saving team-sharing.toml fails, return Err and leave BOTH disk and live state
+    // unchanged without emitting EVENT.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePerm(std::path::PathBuf, u32);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+        let parent = TeamSharingConfig::path(&cfg_path)
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("config parent dir"))?
+            .to_path_buf();
+        let orig_mode = std::fs::metadata(&parent)?.permissions().mode();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
+        let _restore = RestorePerm(parent, orig_mode);
+
+        emitted.lock().clear();
+        let save_err = handle_in_with_policy(
+            &core,
+            Actor::User,
+            set_req(true),
+            None,
+            CallPolicy::default(),
+        )
+        .await;
+        assert!(
+            save_err.is_err(),
+            "failed save to read-only directory must return Err"
+        );
+        assert!(
+            !TeamSharingConfig::load(&cfg_path)?.hosted_directory_enabled,
+            "disk hostedDirectoryEnabled must remain false after failed save"
+        );
+        assert!(
+            !core
+                .state
+                .config
+                .lock()
+                .team_sharing
+                .hosted_directory_enabled,
+            "live hostedDirectoryEnabled must remain false after failed save"
+        );
+        assert!(
+            !emitted.lock().iter().any(|e| e == EVENT),
+            "failed save must not emit {EVENT}"
+        );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}

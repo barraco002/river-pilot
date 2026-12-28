@@ -171,7 +171,13 @@ fn open_router_attribution_follows_the_final_destination_and_respects_explicit_h
         .with_dialect(dialect)
     };
     let root = "https://openrouter.ai/api/v1";
-    let request = |client: ChatClient| client.completion_request(&json!({})).build().unwrap();
+    let http = reqwest::Client::new();
+    let request = |client: ChatClient| {
+        client
+            .completion_request(&http, &json!({}))
+            .build()
+            .unwrap()
+    };
     let attributed = request(client(root, router()));
     assert_eq!(
         attributed.url().as_str(),
@@ -1040,6 +1046,17 @@ fn service_errors_are_classified_by_their_own_shape() {
     assert!(matches!(
         limited,
         Some(RequestError::RateLimited { after: Some(after), scope: BusyScope::Account, .. })
+            if after == header
+    ));
+    let model_limited = service_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        &body("model_rate_limited", true),
+        "m".into(),
+        Some(header),
+    );
+    assert!(matches!(
+        model_limited,
+        Some(RequestError::RateLimited { after: Some(after), scope: BusyScope::Model, .. })
             if after == header
     ));
     let pool_busy = service_error(

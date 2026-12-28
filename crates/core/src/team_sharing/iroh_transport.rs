@@ -52,6 +52,56 @@ use crate::{
 pub const OUTBOUND_IDLE_TTL: Duration = Duration::from_secs(60);
 const ROUTE_LEASE_MS: i64 = 15 * 60 * 1000;
 const REQUEST_ROUTE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const HOSTED_PROBE_BASE: Duration = Duration::from_secs(180);
+const HOSTED_PROBE_JITTER_SECS: u64 = 60;
+const HOSTED_UNREACHABLE_NOTE_AFTER: Duration = Duration::from_secs(150);
+const PROBE_MIN_AGE_MS: i64 = (STEP_DEADLINE.as_millis() as i64) * 2;
+const PROBE_MAX_PER_PASS: usize = 16;
+static IN_FLIGHT_HOSTED_SENDS: LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
+    LazyLock::new(Default::default);
+struct InFlightSendGuard((PathBuf, String));
+impl Drop for InFlightSendGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_HOSTED_SENDS.lock().remove(&self.0);
+    }
+}
+static HOSTED_PROBE_CURSOR: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(Default::default);
+#[cfg(any(test, feature = "test-support"))]
+static TEST_HOSTED_PROBE: LazyLock<Mutex<HashMap<PathBuf, Duration>>> =
+    LazyLock::new(Default::default);
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_hosted_probe_interval_for_test(root: &Path, interval: Option<Duration>) {
+    let mut g = TEST_HOSTED_PROBE.lock();
+    if let Some(d) = interval {
+        g.insert(root.to_path_buf(), d);
+    } else {
+        g.remove(root);
+    }
+    drop(g);
+    wake_hosted_fence_reaper(root);
+}
+#[cfg(any(test, feature = "test-support"))]
+fn test_probe_delay(root: &Path) -> Option<Duration> {
+    TEST_HOSTED_PROBE.lock().get(root).copied()
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn test_probe_delay(_: &Path) -> Option<Duration> {
+    None
+}
+pub(super) fn has_test_probe_override(root: &Path) -> bool {
+    test_probe_delay(root).is_some()
+}
+pub(super) fn next_hosted_probe_delay(root: &Path) -> Duration {
+    test_probe_delay(root).unwrap_or_else(|| {
+        let j = u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap())
+            % (HOSTED_PROBE_JITTER_SECS + 1);
+        HOSTED_PROBE_BASE + Duration::from_secs(j)
+    })
+}
+pub(super) fn emit_hosted_waits_changed(c: &Core) {
+    let _ = c.emit(super::EVENT, json!({"hostedWaitsChanged": true}));
+}
 const MAX_GRANT_FANS: usize = 32;
 const PEER_LIST_GRANTS_TIMEOUT: Duration = Duration::from_secs(4);
 const LIST_GRANTS_DEADLINE: Duration = Duration::from_secs(20);
@@ -531,6 +581,18 @@ async fn exchange_with_lease(
 
 fn default_auth_check(root: PathBuf, host_id: String) -> AuthHook {
     Arc::new(move |id| is_known_peer_in_memory(&root, &host_id, id))
+}
+
+fn hosted_peer_from_dir_host(core: &Core, h: super::DirectoryHost) -> Option<TeamPeerRecord> {
+    let ep: EndpointId = h.endpoint_id.trim().to_ascii_lowercase().parse().ok()?;
+    let (relays, addrs) = super::peers_config::validate_hints(h.relays, h.addrs).ok()?;
+    Some(TeamPeerRecord {
+        peer_id: ep.to_string(),
+        name: h.host_name,
+        relays: super::iroh_protocol::filter_trusted_hosted_relays(core, relays),
+        addrs,
+        added_at_ms: h.last_seen_at_ms,
+    })
 }
 
 impl IrohTeamTransport {
@@ -1688,24 +1750,12 @@ impl IrohTeamTransport {
                 } else {
                     allowed.iter().position(|w| w == &h.host_id)?
                 };
-                let ep: EndpointId = h.endpoint_id.trim().to_ascii_lowercase().parse().ok()?;
-                let (relays, addrs) =
-                    super::peers_config::validate_hints(h.relays, h.addrs).ok()?;
-                let relays = super::iroh_protocol::filter_trusted_hosted_relays(core, relays);
-                let stale = h.applied_version < r.version;
-                Some((
-                    stale,
-                    rank,
+                let (stale, ver, hid) = (
+                    h.applied_version < r.version,
                     h.applied_version,
-                    TeamPeerRecord {
-                        peer_id: ep.to_string(),
-                        name: h.host_name,
-                        relays,
-                        addrs,
-                        added_at_ms: h.last_seen_at_ms,
-                    },
-                    h.host_id,
-                ))
+                    h.host_id.clone(),
+                );
+                Some((stale, rank, ver, hosted_peer_from_dir_host(core, h)?, hid))
             })
             .collect();
         candidates.sort_by_key(|(stale, rank, ver, p, _)| {
@@ -1806,9 +1856,18 @@ impl IrohTeamTransport {
         req_id: &str,
         peer_id: &str,
         from: &str,
-        share_id: &str,
+        r: &RemoteRoute,
+        cand_host_id: &str,
         hosted_session: Option<&Arc<super::HostedSession>>,
     ) -> Result<()> {
+        let probe = r.namespace.strip_prefix("dir:").map(|dir_id| {
+            (
+                dir_id.to_owned(),
+                r.owner_id.clone(),
+                (!cand_host_id.trim().is_empty()).then(|| cand_host_id.to_owned()),
+                (!r.object_id.trim().is_empty()).then(|| r.object_id.clone()),
+            )
+        });
         let (is_hosted_route, hosted_session) = (hosted_session.is_some(), hosted_session.cloned());
         let (root, host, core_opt) = (self.root.clone(), self.host_id.clone(), self.core.clone());
         let now = chrono::Utc::now().timestamp_millis();
@@ -1816,7 +1875,7 @@ impl IrohTeamTransport {
             request_id: req_id.into(),
             peer_id: peer_id.into(),
             caller_thread_id: from.into(),
-            share_id: share_id.into(),
+            share_id: r.root_share_id.clone(),
             deadline_ms: now.saturating_add(REQUEST_ROUTE_TTL_MS),
             state: if is_hosted_route {
                 "pending_hosted"
@@ -1826,7 +1885,7 @@ impl IrohTeamTransport {
             .into(),
         };
         let rt = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let _g = super::rpcs::lock_share_mutations();
             hosted_session
                 .as_deref()
@@ -1841,6 +1900,7 @@ impl IrohTeamTransport {
             db.upsert_hosted_request_route_durable(
                 &route,
                 hosted_session.as_deref().and_then(|s| s.owner()),
+                probe.as_ref(),
             )
             .inspect_err(|_| {
                 if is_hosted_route && let Some(ref core) = core_opt {
@@ -1849,7 +1909,14 @@ impl IrohTeamTransport {
             })
         })
         .await
-        .context("joining request route save")?
+        .context("joining request route save")?;
+        if res.is_ok()
+            && is_hosted_route
+            && let Some(ref core) = self.core
+        {
+            emit_hosted_waits_changed(core);
+        }
+        res
     }
 
     async fn cleanup_rejected_request_route(&self, req_id: &str, is_hosted_route: bool) {
@@ -1865,6 +1932,9 @@ impl IrohTeamTransport {
             }
         })
         .await;
+        if is_hosted_route && let Some(ref core) = self.core {
+            emit_hosted_waits_changed(core);
+        }
     }
 
     fn peer_for_route(&self, r: &RemoteRoute) -> Result<TeamPeerRecord> {
@@ -2004,6 +2074,11 @@ impl ExternalTeamTransport for IrohTeamTransport {
             let mut reminted = false;
             let is_request = kind == ExternalContextKind::Request;
             let is_hosted_route = hosted_session.is_some();
+            let _in_flight = (is_request && is_hosted_route).then(|| {
+                let k = (self.root.clone(), req_id.to_owned());
+                IN_FLIGHT_HOSTED_SENDS.lock().insert(k.clone());
+                InFlightSendGuard(k)
+            });
             let req = TeamRequest::WarpSend {
                 share_id: r.root_share_id.clone(),
                 thread_id: r.object_id.clone(),
@@ -2014,7 +2089,7 @@ impl ExternalTeamTransport for IrohTeamTransport {
                 min_share_set_version: min_ver,
             };
             let mut last_err = None;
-            for (cand, _) in targets {
+            for (cand, cand_host_id) in targets {
                 let cand_ep: EndpointId = match cand.peer_id.parse() {
                     Ok(ep) => ep,
                     Err(_) => {
@@ -2052,7 +2127,8 @@ impl ExternalTeamTransport for IrohTeamTransport {
                         req_id,
                         &cand.peer_id,
                         from,
-                        &r.root_share_id,
+                        r,
+                        &cand_host_id,
                         hosted_session.as_ref(),
                     )
                     .await?;
@@ -2096,7 +2172,8 @@ impl ExternalTeamTransport for IrohTeamTransport {
                                     req_id,
                                     &cand.peer_id,
                                     from,
-                                    &r.root_share_id,
+                                    r,
+                                    &cand_host_id,
                                     hosted_session.as_ref(),
                                 )
                                 .await?;
@@ -2188,7 +2265,8 @@ impl ExternalTeamTransport for IrohTeamTransport {
                             req_id,
                             &cand.peer_id,
                             from,
-                            &r.root_share_id,
+                            r,
+                            &cand_host_id,
                             hosted_session.as_ref(),
                         )
                         .await?;
@@ -3004,62 +3082,365 @@ enum FenceReconcile {
 type FenceReaperMap = HashMap<PathBuf, (Arc<Notify>, bool)>;
 static HOSTED_FENCE_REAPER: LazyLock<Mutex<FenceReaperMap>> = LazyLock::new(Default::default);
 
-async fn reconcile_hosted_outbound_fence(core: &Core) -> FenceReconcile {
-    const EXPIRED_MSG: &str =
-        "The teammate's computer never replied to this request; you can send it again.";
-    let c = core.clone();
-    let (res, emitted) = tokio::task::spawn_blocking(move || {
-        let _g = super::rpcs::lock_share_mutations();
-        let (now, mut emitted) = (chrono::Utc::now().timestamp_millis(), Vec::new());
-        let mut step = || -> Result<FenceReconcile> {
-            let next_dl = match TeamSharingDb::open_if_exists(&c.state.root)? {
-                Some(mut db) => {
-                    for rt in db.expired_pending_hosted_routes(now)? {
-                        let raw = json!({"requestId": rt.request_id, "expired": true, "message": EXPIRED_MSG}).to_string();
-                        let ev = external_reply_peer_event(
-                            format!("team-reply-expired:{}", rt.request_id),
-                            &rt.peer_id,
-                            &rt.share_id,
-                            &rt.request_id,
-                            PeerKind::Failure,
-                            &raw,
-                        );
-                        let ins = c.state.store.lock().with_durable_commit(|st| {
-                            ensure!(
-                                st.find_thread(&rt.caller_thread_id)?.is_some(),
-                                crate::store::Deleted(rt.caller_thread_id.clone())
-                            );
-                            st.insert_peer_event(&rt.caller_thread_id, &ev.from, &ev)
-                        });
-                        match ins {
-                            Ok(()) => emitted.push((rt.caller_thread_id, ev)),
-                            Err(e) if e.is::<crate::store::Deleted>() => {}
-                            Err(e) => return Err(e),
-                        }
-                        db.delete_request_route(&rt.request_id)?;
-                    }
-                    db.next_pending_hosted_route_deadline()?
-                }
-                None => None,
-            };
-            match next_dl {
-                Some(dl) => Ok(FenceReconcile::WaitUntil(Duration::from_millis(
-                    (dl - now).max(1) as u64,
-                ))),
-                None => {
-                    super::set_hosted_outbound_fence_durable(&mut c.state.store.lock(), false)?;
-                    Ok(FenceReconcile::Idle)
+const EXPIRED_MSG: &str =
+    "The teammate's computer never replied to this request; you can send it again.";
+const UNAVAILABLE_MSG: &str =
+    "The other computer is no longer available; you can send this request again.";
+const DISABLED_MSG: &str =
+    "Team sharing has been turned off for now; you can send this request again once it is back on.";
+
+fn is_team_sharing_disabled(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| c.is::<super::TeamSharingDisabled>())
+}
+
+type ProbeLookupCache =
+    HashMap<(String, String, Option<String>), Option<Result<Vec<super::DirectoryHost>, ()>>>;
+
+struct ProbeSweep {
+    session: Arc<super::HostedSession>,
+    start: tokio::time::Instant,
+    dead: HashSet<String>,
+    left: usize,
+}
+
+fn fail_pending_hosted_route_locked(
+    c: &Core,
+    db: &mut TeamSharingDb,
+    rt: &RemoteRequestRoute,
+    msg: &str,
+    session: Option<&super::HostedSession>,
+    wakes: &mut Vec<(String, Option<crate::delegation::PeerEvent>)>,
+) -> Result<()> {
+    if let Some(s) = session
+        && (!s.is_live()
+            || db
+                .hosted_request_route_owner(&rt.request_id)?
+                .as_deref()
+                .is_some_and(|o| s.owner() != Some(o)))
+    {
+        return Ok(());
+    }
+    let Some(mut cur) = db.get_request_route(&rt.request_id)?.filter(|cur| {
+        cur.state == "pending_hosted" && cur.peer_id == rt.peer_id && cur.share_id == rt.share_id
+    }) else {
+        return Ok(());
+    };
+    let raw = json!({"requestId": cur.request_id, "expired": true, "message": msg}).to_string();
+    let ev = external_reply_peer_event(
+        format!("team-reply-expired:{}", cur.request_id),
+        &cur.peer_id,
+        &cur.share_id,
+        &cur.request_id,
+        PeerKind::Failure,
+        &raw,
+    );
+    let reply_id = format!("team-reply:{}", cur.request_id);
+    if c.state
+        .store
+        .lock()
+        .has_peer_event(&cur.caller_thread_id, &reply_id)?
+    {
+        wakes.push((cur.caller_thread_id.clone(), None));
+        cur.state = "delivered".into();
+        return db.mark_request_route_delivered(&cur);
+    }
+    if session.is_some_and(|s| !s.is_live()) {
+        return Ok(());
+    }
+    // Persist expiry (`deadline_ms = 0`) BEFORE committing `team-reply-expired:*` so a crash or
+    // delete failure followed by rollback to a pre-probe `uv=10` binary still rejects late replies
+    // via `now > rt.deadline_ms` and reaps the route idempotently.
+    if cur.deadline_ms > chrono::Utc::now().timestamp_millis() {
+        db.expire_request_route_durable(&cur.request_id)?;
+    }
+    let wake = c.state.store.lock().with_durable_commit(|st| {
+        if st.find_thread(&cur.caller_thread_id)?.is_none() {
+            return Ok(None);
+        }
+        if st.has_peer_event(&cur.caller_thread_id, &ev.id)? {
+            return Ok(Some(None));
+        }
+        match st.insert_peer_event(&cur.caller_thread_id, &ev.from, &ev) {
+            Ok(()) => Ok(Some(Some(ev))),
+            Err(e) if e.is::<crate::store::Deleted>() => Ok(None),
+            Err(e) => Err(e),
+        }
+    })?;
+    if let Some(ev) = wake {
+        wakes.push((cur.caller_thread_id, ev));
+    }
+    db.delete_request_route(&cur.request_id)?;
+    Ok(())
+}
+
+pub(super) async fn commit_probed_failure(
+    core: &Core,
+    session: &Arc<super::HostedSession>,
+    rt: RemoteRequestRoute,
+    msg: &'static str,
+) {
+    let (c, s) = (core.clone(), Arc::clone(session));
+    let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        super::rpcs::test_hook("before_probe_fail_commit", &rt.request_id);
+        let mut wakes = Vec::new();
+        {
+            let _g = super::rpcs::lock_share_mutations();
+            if let Ok(Some(mut db)) = TeamSharingDb::open_if_exists(&c.state.root) {
+                let _ =
+                    fail_pending_hosted_route_locked(&c, &mut db, &rt, msg, Some(&s), &mut wakes);
+                if matches!(db.next_pending_hosted_route_deadline(), Ok(None)) {
+                    let _ =
+                        super::set_hosted_outbound_fence_durable(&mut c.state.store.lock(), false);
                 }
             }
+        }
+        for (recipient, ev) in wakes {
+            let _ = super::iroh_protocol::emit_and_wake_peer(&c, &recipient, ev, true);
+        }
+        s.set_unreachable(&rt.request_id, None);
+        emit_hosted_waits_changed(&c);
+    })
+    .await;
+}
+
+fn note_hosted_reachability(c: &Core, s: &super::HostedSession, id: &str, ok: bool) {
+    let arg = (!ok).then(|| {
+        let d = test_probe_delay(&c.state.root).unwrap_or(HOSTED_UNREACHABLE_NOTE_AFTER);
+        (
+            chrono::Utc::now().timestamp_millis(),
+            d.max(Duration::from_millis(1)).as_millis() as i64,
+        )
+    });
+    if s.set_unreachable(id, arg) {
+        emit_hosted_waits_changed(c);
+    }
+}
+
+async fn probe_pending_hosted_routes(
+    core: &Core,
+    sw: &mut ProbeSweep,
+    budget: Option<usize>,
+) -> usize {
+    let session = &sw.session;
+    let dirs: HashMap<_, _> = super::directories()
+        .into_iter()
+        .filter(|d| d.is_available(core))
+        .map(|d| (d.id(), d))
+        .collect();
+    if dirs.is_empty() {
+        return 0;
+    }
+    let (c, s_owner) = (core.clone(), session.owner().map(str::to_owned));
+    let mut candidates = tokio::task::spawn_blocking(move || -> Result<_> {
+        let Some(db) = TeamSharingDb::open_if_exists_read_only(&c.state.root)? else {
+            return Ok(Vec::new());
         };
-        (step().unwrap_or(FenceReconcile::RetrySoon), emitted)
+        let now = chrono::Utc::now().timestamp_millis();
+        let skip_fresh = test_probe_delay(&c.state.root).is_none();
+        let max_dl = now.saturating_add(REQUEST_ROUTE_TTL_MS - PROBE_MIN_AGE_MS);
+        let mut out = Vec::new();
+        for rt in db.pending_hosted_routes(now, false)? {
+            if IN_FLIGHT_HOSTED_SENDS
+                .lock()
+                .contains(&(c.state.root.clone(), rt.request_id.clone()))
+                || (skip_fresh && rt.deadline_ms > max_dl)
+                || db
+                    .hosted_request_route_owner(&rt.request_id)?
+                    .as_deref()
+                    .is_some_and(|o| s_owner.as_deref() != Some(o))
+            {
+                continue;
+            }
+            let probe = db.hosted_request_route_probe(&rt.request_id)?.or_else(|| {
+                db.active_remote_routes_for_share(&rt.share_id, i64::MIN)
+                    .ok()?
+                    .into_iter()
+                    .find(|r| {
+                        r.object_kind == "share"
+                            && r.namespace.starts_with("dir:")
+                            && !r.owner_id.trim().is_empty()
+                    })
+                    .map(|r| (r.namespace[4..].into(), r.owner_id, None, None))
+            });
+            if let Some(p) = probe {
+                out.push((rt, p));
+            }
+        }
+        Ok(out)
     })
     .await
-    .unwrap_or_else(|_| (FenceReconcile::RetrySoon, Vec::new()));
-    for (recipient, ev) in emitted {
-        let _ = super::iroh_protocol::emit_and_wake_peer(core, &recipient, Some(ev), true);
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    if candidates.is_empty() {
+        HOSTED_PROBE_CURSOR.lock().remove(&core.state.root);
+        return 0;
     }
-    res
+    candidates.sort_by(|a, b| a.0.request_id.cmp(&b.0.request_id));
+    if let Some(last) = HOSTED_PROBE_CURSOR.lock().get(&core.state.root).cloned() {
+        let pos = candidates
+            .iter()
+            .position(|(rt, _)| rt.request_id.as_str() > last.as_str())
+            .unwrap_or(0);
+        candidates.rotate_left(pos);
+    }
+    let (mut cache, mut to_dial) = (ProbeLookupCache::new(), Vec::new());
+    for (rt, (dir_id, owner_id, host_id, thread_id)) in candidates {
+        if !session.is_live() {
+            return 0;
+        }
+        let Some(dir) = dirs.get(dir_id.as_str()) else {
+            continue;
+        };
+        let key = (dir_id, owner_id, host_id);
+        let lookup = match cache.get(&key) {
+            Some(hit) => hit.clone(),
+            None => {
+                let f = session.run(dir.probe_owner_hosts(core, &key.1, key.2.as_deref()));
+                let r = match timeout(STEP_DEADLINE, f).await {
+                    Ok(Ok(Some(hs))) => Some(Ok(hs)),
+                    Ok(Err(ref e)) if is_team_sharing_disabled(e) => Some(Err(())),
+                    _ => None,
+                };
+                cache.insert(key, r.clone());
+                r
+            }
+        };
+        match lookup {
+            Some(Err(())) => commit_probed_failure(core, session, rt, DISABLED_MSG).await,
+            Some(Ok(hs)) => match hs
+                .into_iter()
+                .find(|h| h.endpoint_id.trim().eq_ignore_ascii_case(&rt.peer_id))
+            {
+                Some(h) => {
+                    if let Some(peer) = hosted_peer_from_dir_host(core, h) {
+                        to_dial.push((rt, dir, peer, thread_id));
+                    }
+                }
+                None => commit_probed_failure(core, session, rt, UNAVAILABLE_MSG).await,
+            },
+            None => {}
+        }
+    }
+    let sweep_total = budget.map_or(to_dial.len(), |b| b.min(to_dial.len()));
+    let take = sweep_total.min(PROBE_MAX_PER_PASS);
+    let mut left = sweep_total.saturating_sub(take);
+    to_dial.truncate(take);
+    let (tr, mut last_id) = (shared_transport(core), None);
+    for (rt, dir, peer, thread_id) in to_dial {
+        if !session.is_live() {
+            left = 0;
+            break;
+        }
+        last_id = Some(rt.request_id.clone());
+        if sw.dead.contains(&rt.peer_id) {
+            note_hosted_reachability(core, session, &rt.request_id, false);
+            continue;
+        }
+        match async {
+            let has_tid = thread_id.is_some();
+            let req = TeamRequest::RequestStatus {
+                share_id: rt.share_id.clone(),
+                request_id: rt.request_id.clone(),
+                thread_id,
+            };
+            for attempt in 0..2 {
+                let mf = tr.mint_dir_attestation(core, session, &**dir, attempt == 1);
+                let att = match timeout(STEP_DEADLINE, mf).await {
+                    Ok(Ok(a)) => a,
+                    Ok(Err(ref e)) if is_team_sharing_disabled(e) => {
+                        return Some(Err(DISABLED_MSG));
+                    }
+                    _ => return None,
+                };
+                let rpc = session.run(tr.rpc_checked(&peer, Some(att), &req, false));
+                let res = timeout(STEP_DEADLINE, rpc).await;
+                if attempt == 0 && res.as_ref().is_ok_and(is_rpc_attestation_expired) {
+                    note_hosted_reachability(core, session, &rt.request_id, true);
+                    continue;
+                }
+                return match res {
+                    Ok(Ok((TeamResponse::RequestStatus { ref status }, _)))
+                        if status == "canceled" || (status == "unknown" && has_tid) =>
+                    {
+                        Some(Err(UNAVAILABLE_MSG))
+                    }
+                    Ok(Ok(_)) => Some(Ok(true)),
+                    Ok(Err(ref e)) if is_attestation_expired_err(e) => Some(Ok(true)),
+                    Err(_) | Ok(Err(_)) if session.is_live() => {
+                        sw.dead.insert(rt.peer_id.clone());
+                        Some(Ok(false))
+                    }
+                    _ => None,
+                };
+            }
+            None
+        }
+        .await
+        {
+            Some(Err(msg)) => commit_probed_failure(core, session, rt, msg).await,
+            Some(Ok(ok)) => note_hosted_reachability(core, session, &rt.request_id, ok),
+            None => {}
+        }
+    }
+    if !session.is_live() {
+        return 0;
+    }
+    if let Some(id) = last_id {
+        HOSTED_PROBE_CURSOR
+            .lock()
+            .insert(core.state.root.clone(), id);
+    }
+    left
+}
+
+async fn reconcile_hosted_outbound_fence(core: &Core) -> FenceReconcile {
+    let c = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let (res, wakes) = {
+            let _g = super::rpcs::lock_share_mutations();
+            let (now, mut wakes) = (chrono::Utc::now().timestamp_millis(), Vec::new());
+            let mut step = || -> Result<FenceReconcile> {
+                let next_dl = match TeamSharingDb::open_if_exists(&c.state.root)? {
+                    Some(mut db) => {
+                        for rt in db.pending_hosted_routes(now, true)? {
+                            fail_pending_hosted_route_locked(
+                                &c,
+                                &mut db,
+                                &rt,
+                                EXPIRED_MSG,
+                                None,
+                                &mut wakes,
+                            )?;
+                        }
+                        db.next_pending_hosted_route_deadline()?
+                    }
+                    None => None,
+                };
+                match next_dl {
+                    Some(dl) => Ok(FenceReconcile::WaitUntil(Duration::from_millis(
+                        (dl - now).max(1) as u64,
+                    ))),
+                    None => {
+                        super::set_hosted_outbound_fence_durable(&mut c.state.store.lock(), false)?;
+                        Ok(FenceReconcile::Idle)
+                    }
+                }
+            };
+            (step().unwrap_or(FenceReconcile::RetrySoon), wakes)
+        };
+        let had_wakes = !wakes.is_empty();
+        for (recipient, ev) in wakes {
+            let _ = super::iroh_protocol::emit_and_wake_peer(&c, &recipient, ev, true);
+        }
+        if had_wakes {
+            emit_hosted_waits_changed(&c);
+        }
+        res
+    })
+    .await
+    .unwrap_or(FenceReconcile::RetrySoon)
 }
 
 pub(crate) fn wake_hosted_fence_reaper(root: &Path) {
@@ -3099,6 +3480,8 @@ fn schedule_hosted_fence_reconcile_on(c: &Core, handle: &tokio::runtime::Handle)
         #[cfg(not(test))]
         let retry_base = Duration::from_secs(5);
         let mut backoff = retry_base;
+        let (mut next_probe, mut sweep): (Option<tokio::time::Instant>, Option<ProbeSweep>) =
+            (None, None);
         loop {
             if let Some((_, dirty)) = HOSTED_FENCE_REAPER.lock().get_mut(&root) {
                 *dirty = false;
@@ -3107,20 +3490,59 @@ fn schedule_hosted_fence_reconcile_on(c: &Core, handle: &tokio::runtime::Handle)
                 FenceReconcile::Idle => {
                     let mut g = HOSTED_FENCE_REAPER.lock();
                     if g.get(&root).is_some_and(|(_, dirty)| *dirty) {
+                        (next_probe, sweep) = (None, None);
                         continue;
                     }
                     g.remove(&root);
+                    HOSTED_PROBE_CURSOR.lock().remove(&root);
                     break;
                 }
                 FenceReconcile::WaitUntil(dur) => {
                     backoff = retry_base;
+                    if sweep.is_some()
+                        || next_probe.is_some_and(|at| tokio::time::Instant::now() >= at)
+                    {
+                        let cur = super::sync_hosted_session(&core);
+                        if !matches!((&sweep, &cur), (Some(s), Some(c)) if Arc::ptr_eq(&s.session, c))
+                        {
+                            sweep = None;
+                        }
+                        if let Some(session) = cur {
+                            let budget = sweep.as_ref().map(|s| s.left);
+                            let st = sweep.get_or_insert_with(|| ProbeSweep {
+                                session,
+                                start: tokio::time::Instant::now(),
+                                dead: HashSet::new(),
+                                left: 0,
+                            });
+                            st.left = probe_pending_hosted_routes(&core, st, budget).await;
+                            #[cfg(test)]
+                            super::rpcs::test_hook("after_probe_batch", &root.to_string_lossy());
+                            if st.left == 0 {
+                                let start = st.start;
+                                sweep = None;
+                                let delay = next_hosted_probe_delay(&root);
+                                let floor = tokio::time::Instant::now()
+                                    + delay.min(Duration::from_secs(1));
+                                next_probe = Some((start + delay).max(floor));
+                            }
+                        } else {
+                            next_probe = None;
+                        }
+                        continue;
+                    }
+                    let cap = tokio::time::Instant::now() + next_hosted_probe_delay(&root);
+                    let probe_at = *next_probe.insert(next_probe.map_or(cap, |p| p.min(cap)));
+                    let wait =
+                        dur.min(probe_at.saturating_duration_since(tokio::time::Instant::now()));
                     tokio::select! {
                         biased;
                         () = notify.notified() => {}
-                        () = tokio::time::sleep(dur) => {}
+                        () = tokio::time::sleep(wait) => {}
                     }
                 }
                 FenceReconcile::RetrySoon => {
+                    sweep = None;
                     let wait = backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     tokio::select! {

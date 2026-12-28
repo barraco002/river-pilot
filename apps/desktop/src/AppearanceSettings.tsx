@@ -1,4 +1,10 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import {
+  currentPalette,
+  PALETTE_CHOSEN_EVENT,
+  paletteForcedMode,
+  type ThemeChoice,
+} from './colorTheme';
 import { ChoiceTiles, ModeSwatch } from './ChoiceTiles';
 import { ThemePicker } from './ThemePicker';
 import { SettingsGroup } from './settingsSearch';
@@ -32,6 +38,17 @@ export function AppearanceSettings({
 }) {
   const mode = useThemeMode();
   const zoom = useUiZoom();
+  const [chosenPalette, setChosenPalette] = useState<ThemeChoice>(() => currentPalette());
+  useEffect(() => {
+    const sync = () => setChosenPalette(currentPalette());
+    window.addEventListener(PALETTE_CHOSEN_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(PALETTE_CHOSEN_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+  const forcedMode = paletteForcedMode(chosenPalette);
   return (
     <>
       <SettingsGroup title="Theme">
@@ -49,7 +66,11 @@ export function AppearanceSettings({
             chooseThemeMode(value);
           }}
         />
-        <p className="muted">Auto follows the system. Every theme has a light and a dark.</p>
+        <p className="muted">
+          {forcedMode
+            ? `The selected theme always uses ${forcedMode} mode. Your choice here still applies to other themes.`
+            : 'Auto follows the system. Most themes have a light and a dark.'}
+        </p>
       </SettingsGroup>
       {layout}
       <SettingsGroup title="Text">

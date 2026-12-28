@@ -111,6 +111,29 @@ export function openNeeds(needs: readonly NeedsHuman[]): HumanNeed[] {
   return needs.filter((need): need is HumanNeed => !need.dismissed && isHumanNeed(need));
 }
 
+const needsListeners = new Set<() => void>();
+let currentNeedsHuman: readonly NeedsHuman[] = [];
+
+/**
+ * Reactive store mirroring the app's latest `needsHuman` snapshot so auxiliary
+ * surfaces (such as theme HUD telemetry) can read open needs without scraping
+ * sidebar DOM badges, including across split-pair and filtered rows.
+ */
+export const needsHumanStore = {
+  get: (): readonly NeedsHuman[] => currentNeedsHuman,
+  set(needs: readonly NeedsHuman[]) {
+    if (needs === currentNeedsHuman) return;
+    currentNeedsHuman = needs;
+    needsListeners.forEach((listener) => listener());
+  },
+  subscribe(listener: () => void) {
+    needsListeners.add(listener);
+    return () => {
+      needsListeners.delete(listener);
+    };
+  },
+};
+
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
 const shownNeedCache = new WeakMap<HumanNeed, HumanNeed>();

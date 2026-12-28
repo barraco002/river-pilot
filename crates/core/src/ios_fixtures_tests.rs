@@ -494,6 +494,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                         unreachable_since: None,
                         rate_limited_since: None,
                         provider: None,
+                        model: None,
                         busy_scope: None,
                     }),
                     discarded: vec!["a2".into()],

@@ -215,6 +215,7 @@ impl ResponsesClient for Scripted {
                         unreachable_since: None,
                         rate_limited_since: None,
                         provider: None,
+                        model: None,
                         busy_scope: None,
                     }),
                     discard: true,

@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::responses::RequestError;
+use crate::responses::{ClientLease, RequestError};
 
 /// Where a provider's requests go and how they authenticate.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -246,6 +246,7 @@ pub struct Authorizer {
     session: Option<Arc<dyn SessionAuth>>,
     header_policy: crate::responses::HeaderPolicy,
     preflight: Option<crate::responses::Preflight>,
+    http_override: Option<reqwest::Client>,
 }
 
 /// The secret one attempt sends.
@@ -257,9 +258,13 @@ enum Secret {
 
 /// An HTTP response from [`Authorizer`], paired with when its winning HTTP
 /// send started (after credential resolution and any 401 refresh).
+///
+/// Keep the `SentResponse` binding alive until the response body or stream
+/// finishes: `_lease` holds the shared client's in-flight slot until dropped.
 pub struct SentResponse {
     pub response: reqwest::Response,
     pub sent_at: SystemTime,
+    pub(crate) _lease: ClientLease,
 }
 
 impl Authorizer {
@@ -287,7 +292,21 @@ impl Authorizer {
             session: None,
             header_policy: crate::responses::HeaderPolicy::default(),
             preflight: None,
+            http_override: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_override = Some(client);
+        self
+    }
+
+    pub(crate) fn checkout(&self) -> Result<ClientLease> {
+        match &self.http_override {
+            Some(c) => Ok(ClientLease::fixed(c.clone())),
+            None => crate::responses::checkout_shared_client(),
+        }
     }
 
     pub fn with_session(mut self, session: Option<Arc<dyn SessionAuth>>) -> Self {
@@ -374,7 +393,7 @@ impl Authorizer {
     pub async fn send(
         &self,
         what: &str,
-        build: impl Fn() -> reqwest::RequestBuilder,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
         resends: Option<&AtomicU32>,
     ) -> Result<SentResponse, RequestError> {
         self.send_described(
@@ -391,7 +410,7 @@ impl Authorizer {
     /// error is classified as `send`'s is.
     pub async fn send_described(
         &self,
-        build: impl Fn() -> reqwest::RequestBuilder,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
         describe: impl Fn(&reqwest::Error) -> String,
         resends: Option<&AtomicU32>,
     ) -> Result<SentResponse, RequestError> {
@@ -402,16 +421,24 @@ impl Authorizer {
                 preflight()?;
             }
             let sent_at = SystemTime::now();
-            let response = self.apply(build(), &secret).send().await.map_err(|error| {
-                let message = describe(&error);
-                RequestError::from_send(error, message, &self.endpoint.base_url)
-            })?;
+            let lease = self
+                .checkout()
+                .map_err(|e| RequestError::Terminal(format!("{e:#}")))?;
+            let response = self
+                .apply(build(&lease.client), &secret)
+                .send()
+                .await
+                .map_err(|error| {
+                    let message = describe(&error);
+                    RequestError::from_send(error, message, &self.endpoint.base_url)
+                })?;
             self.header_policy.verify_response(response.headers())?;
             if !refreshed
                 && let (Secret::Session(current), Some(session)) =
                     (&secret, self.session().ok().flatten())
                 && session.rejected(response.status(), response.headers())
             {
+                drop((response, lease));
                 let rejected = current.access_token.clone();
                 secret = self.secret(Some(&rejected)).await.map_err(|error| {
                     without_credential(error.context("refreshing a rejected sign-in"))
@@ -428,7 +455,11 @@ impl Authorizer {
             if let Some(session) = &self.session {
                 session.observe_response(response.url(), response.headers());
             }
-            return Ok(SentResponse { response, sent_at });
+            return Ok(SentResponse {
+                response,
+                sent_at,
+                _lease: lease,
+            });
         }
     }
 
@@ -440,23 +471,34 @@ impl Authorizer {
     pub async fn send_once(
         &self,
         what: &str,
-        build: impl Fn() -> reqwest::RequestBuilder,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<SentResponse, RequestError> {
         let secret = self.secret(None).await.map_err(without_credential)?;
         if let Some(preflight) = &self.preflight {
             preflight()?;
         }
         let sent_at = SystemTime::now();
-        let response = self.apply(build(), &secret).send().await.map_err(|error| {
-            let message = format!("request to {what} failed: {error}");
-            RequestError::from_send(error, message, &self.endpoint.base_url)
-        })?;
+        let lease = self
+            .checkout()
+            .map_err(|e| RequestError::Terminal(format!("{e:#}")))?;
+        let response = self
+            .apply(build(&lease.client), &secret)
+            .send()
+            .await
+            .map_err(|error| {
+                let message = format!("request to {what} failed: {error}");
+                RequestError::from_send(error, message, &self.endpoint.base_url)
+            })?;
         crate::responses::observe_answer(response.status());
         self.header_policy.verify_response(response.headers())?;
         if let Some(session) = &self.session {
             session.observe_response(response.url(), response.headers());
         }
-        Ok(SentResponse { response, sent_at })
+        Ok(SentResponse {
+            response,
+            sent_at,
+            _lease: lease,
+        })
     }
 
     /// `send` for a request that is not retried, such as a model listing:
@@ -464,11 +506,10 @@ impl Authorizer {
     pub async fn fetch(
         &self,
         what: &str,
-        build: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response> {
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<SentResponse> {
         self.send(what, build, None)
             .await
-            .map(|sent| sent.response)
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 }
@@ -478,10 +519,11 @@ impl Authorizer {
 /// answers cleanly, turning HTML error pages into plain-language errors
 /// instead of raw markup.
 pub(crate) async fn read_listing_body(
-    response: reqwest::Response,
+    sent: SentResponse,
     url: &str,
     label: &str,
 ) -> Result<(String, Option<u64>)> {
+    let response = sent.response;
     let status = response.status();
     let max_request_bytes = response
         .headers()
@@ -520,13 +562,15 @@ pub(crate) async fn read_listing_body(
 pub async fn list_models(
     authorizer: &Authorizer,
     url: &str,
-    build: impl Fn() -> reqwest::RequestBuilder,
+    build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 ) -> Result<Vec<crate::responses::ModelEntry>> {
-    let response = authorizer
-        .fetch("models", || build().timeout(Duration::from_secs(20)))
+    let sent = authorizer
+        .fetch("models", |http| {
+            build(http).timeout(Duration::from_secs(20))
+        })
         .await
         .with_context(|| format!("listing models at {url}"))?;
-    let (text, max_request_bytes) = read_listing_body(response, url, "models").await?;
+    let (text, max_request_bytes) = read_listing_body(sent, url, "models").await?;
     let body: serde_json::Value = serde_json::from_str(&text).context("decoding model list")?;
     Ok(body["data"]
         .as_array()
@@ -571,8 +615,7 @@ pub async fn list_models_at(
     url: &str,
 ) -> Result<Vec<crate::responses::ModelEntry>> {
     let authorizer = Authorizer::new(endpoint)?.with_session(session);
-    let http = crate::responses::http_client(&crate::responses::RetryPolicy::default())?;
-    list_models(&authorizer, url, || http.get(url)).await
+    list_models(&authorizer, url, |http| http.get(url)).await
 }
 
 /// A request for a JSON document a provider serves beside its wire API, at
@@ -593,18 +636,20 @@ pub async fn json_at(
         ..endpoint
     })?
     .with_session(session);
-    let http = crate::responses::http_client(&crate::responses::RetryPolicy::default())?;
-    let response = authorizer
-        .fetch(url, || {
+    let timeout = crate::responses::RetryPolicy::default().idle_timeout;
+    let sent = authorizer
+        .fetch(url, |http| {
             let request = http
                 .request(method.clone(), url)
-                .header(reqwest::header::ACCEPT, "application/json");
+                .header(reqwest::header::ACCEPT, "application/json")
+                .timeout(timeout);
             match body {
                 Some(body) => request.json(body),
                 None => request,
             }
         })
         .await?;
+    let response = sent.response;
     let status = response.status();
     let text = response
         .text()

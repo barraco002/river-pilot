@@ -71,6 +71,7 @@ pub(crate) const PASSED: &[&str] = &[
     "river-pilot-memory",
     "river-pilot-activity",
     crate::artifact_shares::EVENT,
+    crate::team_sharing::EVENT,
     REFUSED,
 ];
 
@@ -114,24 +115,36 @@ pub async fn rows(core: &Core) -> Result<Value> {
         .context("joining the rows an app bootstraps from")?
 }
 
-/// What an app derives with this daemon's logic (`Request::Views`).
 pub async fn views(core: &Core) -> Result<Value> {
+    views_for(core, true).await
+}
+
+pub(crate) async fn views_for(core: &Core, include_hosted: bool) -> Result<Value> {
     let reading = core.clone();
     core.runtime()
         .spawn_blocking(move || {
-            // Whether this daemon closes an unused thread on its own when a
-            // window leaves it (`peers::older_hosts`).
             let discards =
                 crate::peers::older_hosts(&reading, crate::link::CLOSE_IF_UNTITLED)?.is_empty();
-            let reader = reading.state.reader.lock();
-            let threads = reader.threads()?;
-            let mut closable: Vec<String> = reader.closable_ids(&threads)?.into_iter().collect();
-            closable.sort();
-            Ok(json!({
-                "outstandingRequests": reader.outstanding_requests()?,
-                "closable": closable,
-                "discards": discards,
-            }))
+            let (outstanding, closable, live_ids) = {
+                let reader = reading.state.reader.lock();
+                let threads = reader.threads()?;
+                let mut closable: Vec<String> =
+                    reader.closable_ids(&threads)?.into_iter().collect();
+                closable.sort();
+                let live_ids: HashSet<String> =
+                    threads.into_iter().filter(|t| !t.deleted).map(|t| t.id).collect();
+                (reader.outstanding_requests()?, closable, live_ids)
+            };
+            let hosted: Vec<Value> = if include_hosted && !reading.state.peers.is_shared() {
+                crate::team_sharing::current_hosted_waits(&reading)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|w| w["callerId"].as_str().is_some_and(|id| live_ids.contains(id)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(json!({"outstandingRequests": outstanding, "hostedRequests": hosted, "closable": closable, "discards": discards}))
         })
         .await
         .context("joining the views an app derives")?

@@ -7,7 +7,7 @@ publish = false
 description = "Selects the process-wide Rustls crypto provider and shares the system's root certificates among HTTP clients"
 
 [dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 # Where reqwest's platform verifier reads the roots from files (Linux and
@@ -15,3 +15,6 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 # operating system on each handshake instead.
 [target.'cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))'.dependencies]
 rustls-native-certs = "0.8"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

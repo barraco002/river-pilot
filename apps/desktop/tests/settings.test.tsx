@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act as action, backend } from '../src/api';
 import { DaemonCapabilities } from '../src/hooks';
+import { ensureModelCatalog } from '../src/model-catalog';
 import { modelName } from '../src/models';
 import { Palette } from '../src/Palette';
 import { Settings } from '../src/Settings';
@@ -336,9 +337,7 @@ it('keeps the configured completion model and offers only choices the host suppo
   };
   await renderSettings(config);
   await go('Agent');
-  const picker = container.querySelector<HTMLSelectElement>(
-    'select[data-search="nextMessage.model"]',
-  )!;
+  const picker = container.querySelector<HTMLButtonElement>('[data-search="nextMessage.model"]')!;
   expect(container.querySelector('[data-search="nextMessage.geminiModel"]')).toBeNull();
   expect(picker.closest('section')).toBe(input('Enable Tab completion').closest('section'));
   expect(picker.value).toBe('openai/gpt-5.6-luna');
@@ -349,16 +348,14 @@ it('keeps the configured completion model and offers only choices the host suppo
   expect(help).toContain('never their text');
   expect(help).toContain('named by its title');
   expect(help).not.toContain('waiting question');
-  expect([...picker.options].map(({ value }) => value).sort()).toEqual([
+  await act(async () => picker.click());
+  const options = completionOptions();
+  expect(options.map((item) => item.dataset.value)).toEqual([
     '',
     'openai/gpt-5.4-mini',
-    'openai/gpt-5.6-luna',
     'openai/gpt-6-luna',
   ]);
-  await act(async () => {
-    picker.value = 'openai/gpt-6-luna';
-    picker.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+  await act(async () => options[2].click());
   expect(action).toHaveBeenCalledExactlyOnceWith({
     action: 'set_config',
     patch: { nextMessage: { model: 'openai/gpt-6-luna' } },
@@ -366,17 +363,70 @@ it('keeps the configured completion model and offers only choices the host suppo
   expect(input('Enable Tab completion').checked).toBe(true);
 });
 
-it('offers all fast completion models in one picker across providers', async () => {
+function completionOptions() {
+  return [...container.querySelectorAll<HTMLElement>('.completion-options [role="option"]')];
+}
+
+it('keeps the saved model but only offers clearing it after a rejected refresh', async () => {
+  const saved = 'relay/gpt-5-mini';
+  const config = {
+    ...defaultConfig,
+    providers: [{ ...defaultConfig.providers[0], baseUrl: 'https://completion-refresh.test/v1' }],
+    nextMessage: { model: saved },
+  };
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  vi.mocked(backend).mockResolvedValue({
+    models: [
+      { id: saved, api: 'responses', nextMessage: true },
+      { id: 'relay/other', api: 'responses', nextMessageCompatible: true },
+    ],
+    errors: [],
+    sounds: [],
+  });
+  await renderSettings(config);
+  await go('Agent');
+  const picker = container.querySelector<HTMLButtonElement>('[data-search="nextMessage.model"]')!;
+  await act(async () => picker.click());
+  expect(completionOptions().map((item) => item.dataset.value)).toEqual(['', saved, 'relay/other']);
+
+  clock.mockReturnValue(now + 60_000);
+  vi.mocked(backend).mockRejectedValueOnce(new Error('connection lost'));
+  await act(async () => ensureModelCatalog(config));
+  expect(picker.value).toBe(saved);
+  expect(picker.textContent).toContain(saved);
+  expect(completionOptions().map((item) => item.dataset.value)).toEqual(['']);
+  expect(action).not.toHaveBeenCalled();
+  await act(async () => completionOptions()[0].click());
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { nextMessage: { model: '' } },
+  });
+});
+
+it('recommends fast models first and searches eligible models by provider and ID', async () => {
+  const kimi = 'relay/moonshotai/Kimi-K3.1-Pro';
+  const deepseek = 'relay/deepseek-ai/DeepSeek-V4.1-Flash';
   vi.mocked(backend).mockResolvedValue({
     models: [
       { id: 'openai/gpt-6-luna', api: 'responses', nextMessage: true },
       { id: 'google/gemini-4-hydrogen', api: 'interactions', nextMessage: true },
       { id: 'anthropic/claude-haiku-4-5', api: 'messages', nextMessage: true },
-      { id: 'relay/deepseek-ai/DeepSeek-V4.1-Flash-1017', api: 'responses', nextMessage: true },
+      { id: deepseek, api: 'responses', nextMessageCompatible: true },
+      {
+        id: kimi,
+        model: 'moonshotai/Kimi-K3.1-Pro',
+        groupName: 'Hosted',
+        api: 'responses',
+        nextMessage: false,
+        nextMessageCompatible: true,
+      },
+      { id: 'chat/moonshotai/Kimi-K3.1-Pro', api: 'chat', nextMessage: false },
+      { id: 'offline/other', api: 'responses', endpoint: 'offline', nextMessageCompatible: true },
       { id: 'google/gemini-4-carbon', api: 'interactions' },
       { id: 'anthropic/claude-opus-4-6', api: 'messages' },
     ],
-    errors: [],
+    errors: [{ endpoint: 'offline', error: 'failed to refresh' }],
     sounds: [],
   });
   await renderSettings({
@@ -385,24 +435,56 @@ it('offers all fast completion models in one picker across providers', async () 
     nextMessage: { model: 'google/gemini-3.8-flash' },
   });
   await go('Agent');
-  const picker = container.querySelector<HTMLSelectElement>('[data-search="nextMessage.model"]')!;
+  const picker = container.querySelector<HTMLButtonElement>('[data-search="nextMessage.model"]')!;
   expect(container.querySelector('[data-search="nextMessage.geminiModel"]')).toBeNull();
   expect(picker.value).toBe('google/gemini-3.8-flash');
-  expect([...picker.options].map((option) => option.value)).toEqual([
+  await act(async () => picker.click());
+  const options = completionOptions();
+  const values = () => completionOptions().map((item) => item.dataset.value);
+  expect(values()).toEqual([
     '',
     'anthropic/claude-haiku-4-5',
-    'google/gemini-3.8-flash',
     'google/gemini-4-hydrogen',
     'openai/gpt-6-luna',
-    'relay/deepseek-ai/DeepSeek-V4.1-Flash-1017',
+    kimi,
+    deepseek,
   ]);
-  await act(async () => {
-    picker.value = 'google/gemini-4-hydrogen';
-    picker.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+  expect(
+    options.filter((option) => option.querySelector('small')?.textContent === 'Recommended'),
+  ).toEqual(options.slice(1, 4));
+  const search = () => container.querySelector<HTMLInputElement>('.completion-options input')!;
+  expect(document.activeElement).toBe(search());
+  await act(async () => picker.click());
+  expect(picker.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(picker);
+  expect(action).not.toHaveBeenCalled();
+  await act(async () => picker.click());
+  await type(search(), 'no matches');
+  expect(values()).toEqual([]);
+  await press(search(), 'Enter');
+  await type(search(), 'dEePsEek');
+  expect(values()).toEqual([deepseek]);
+  await press(search(), 'Escape');
+  expect(close).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(picker);
+  expect(picker.value).toBe('google/gemini-3.8-flash');
+  expect(action).not.toHaveBeenCalled();
+  await act(async () => picker.click());
+  expect(search().value).toBe('');
+  await type(search(), 'relay');
+  expect(values()).toEqual([kimi, deepseek]);
+  await press(search(), 'ArrowDown');
+  expect(
+    document.getElementById(search().getAttribute('aria-activedescendant')!)?.dataset.value,
+  ).toBe(deepseek);
+  await type(search(), 'relay KIMI');
+  expect(values()).toEqual([kimi]);
+  await press(search(), 'Enter', { isComposing: true });
+  expect(action).not.toHaveBeenCalled();
+  await press(search(), 'Enter');
   expect(action).toHaveBeenCalledExactlyOnceWith({
     action: 'set_config',
-    patch: { nextMessage: { model: 'google/gemini-4-hydrogen' } },
+    patch: { nextMessage: { model: kimi } },
   });
 });
 

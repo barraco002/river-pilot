@@ -592,7 +592,7 @@ export function ThreadPrsPane({
 
   return (
     <div ref={paneRef} className="thread-prs-pane" aria-label="Thread pull requests">
-      {selected && (selectedPr || linked) && (
+      {selected && (selectedPr || linked) ? (
         <section
           ref={inspectorRef}
           className="thread-prs-inspector"
@@ -739,6 +739,8 @@ export function ThreadPrsPane({
             </div>
           )}
         </section>
+      ) : (
+        <div className="thread-prs-inspector" aria-hidden="true" />
       )}
 
       <div ref={browseRef} className="thread-prs-browse">
