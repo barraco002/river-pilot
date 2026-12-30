@@ -37,8 +37,8 @@ test('River Pilot is the stylesheet itself: no attribute', () => {
   expect(document.documentElement.hasAttribute('data-palette')).toBe(false);
 });
 
-test('a new install opens in Mac; a choice is saved, and survives a value it does not know', () => {
-  expect(currentPalette()).toBe('mac');
+test('a new install opens in Codex; a choice is saved, and survives a value it does not know', () => {
+  expect(currentPalette()).toBe('codex');
   choosePalette('sakura');
   expect(currentPalette()).toBe('sakura');
   expect(document.documentElement.dataset.palette).toBe('sakura');
@@ -46,7 +46,7 @@ test('a new install opens in Mac; a choice is saved, and survives a value it doe
   expect(currentPalette()).toBe('river-pilot');
   localStorage.setItem('river-pilot-palette', 'a theme from a newer build');
   expect(savedPalette()).toBeNull();
-  expect(currentPalette()).toBe('mac');
+  expect(currentPalette()).toBe('codex');
 });
 
 test('a theme on glass shows the desktop through its chrome once the window can blur it', async () => {

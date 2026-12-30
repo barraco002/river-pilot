@@ -67,18 +67,20 @@ it('offers the theme alone after Connect', async () => {
 it('previews hover and keyboard focus only inside the sample, then restores the selection', async () => {
   const preview = () => container.querySelector<HTMLElement>('.theme-preview')!.dataset.palette;
   const windowTheme = document.documentElement.dataset.palette;
-  const [chosen, , other] = tiles('Theme');
-  expect(preview()).toBe(palettes[0].id);
+  const other = tiles('Theme')[2];
+  const chosen = tiles('Theme').find((tile) => tile.getAttribute('aria-checked') === 'true')!;
+  const initialChoice = localStorage.getItem('river-pilot-palette');
+  expect(preview()).toBe('codex');
   await act(async () => other.dispatchEvent(new MouseEvent('pointerover', { bubbles: true })));
   expect(preview()).toBe(palettes[2].id);
   expect(document.documentElement.dataset.palette).toBe(windowTheme);
   expect(chosen.getAttribute('aria-checked')).toBe('true');
   await act(async () => other.dispatchEvent(new MouseEvent('pointerout', { bubbles: true })));
-  expect(preview()).toBe(palettes[0].id);
+  expect(preview()).toBe('codex');
   await act(async () => other.focus());
   expect(preview()).toBe(palettes[2].id);
   expect(document.documentElement.dataset.palette).toBe(windowTheme);
-  expect(localStorage.getItem('river-pilot-palette')).toBeNull();
+  expect(localStorage.getItem('river-pilot-palette')).toBe(initialChoice);
   await act(async () => other.click());
   await act(async () => other.blur());
   expect(preview()).toBe(palettes[2].id);

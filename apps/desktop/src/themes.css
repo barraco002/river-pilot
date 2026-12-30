@@ -1,8 +1,8 @@
 /*
  * Themes. A theme is a palette: values for the colour variables style.css
  * defines, in a light and a dark, and nothing else. River Pilot is style.css's own
- * values, so it has no block here. Mac is the one a new install opens in
- * (`currentPalette` in colorTheme.ts).
+ * values, so it has no block here. Codex is the customized build's default
+ * (`currentPalette` in colorTheme.ts); Mac remains available.
  *
  * `data-theme` on the root is the mode, light or dark; `data-palette` is the
  * theme, and `data-glass` is set while it is drawn on glass. Every dark block sets each variable its light block sets, so no
@@ -69,6 +69,74 @@
   --success-bg: #1f3327;
   --overlay: #00000066;
   --syntax-invalid: #ff7b72;
+}
+
+/* Codex: ChatGPT's monochrome restraint, adapted to an agent workspace. */
+:root[data-palette='codex'],
+.theme-swatch[data-palette='codex'] {
+  --canvas: #ffffff;
+  --sidebar: #f9f9f9;
+  --panel: #f7f7f7;
+  --surface: #f0f0f0;
+  --hover: #ececec;
+  --selected: #e7e7e7;
+  --text: #0d0d0d;
+  --muted: #5d5d5d;
+  --subtle: #626262;
+  --border: #e3e3e3;
+  --control: #757575;
+  --accent: #0d0d0d;
+  --accent-hover: #2f2f2f;
+  --accent-ink: #ffffff;
+  --unread: #0d0d0d;
+  --selection-bg: #d7d7d7;
+  --selection-text: #0d0d0d;
+  --error: #b42318;
+  --error-bg: #fdecea;
+  --warning: #855600;
+  --warning-bg: #fcf0d9;
+  --success: #287548;
+  --success-bg: #e7f3e9;
+  --overlay: #00000066;
+  --syntax-keyword: #c7254e;
+  --syntax-string: #0a625c;
+  --syntax-literal: #175cd3;
+  --syntax-name: #6941c6;
+  --syntax-invalid: #b42318;
+  --syntax-tag: #287548;
+}
+:root[data-palette='codex'][data-theme='dark'],
+:root[data-theme='dark'] .theme-swatch[data-palette='codex'] {
+  --canvas: #212121;
+  --sidebar: #171717;
+  --panel: #1b1b1b;
+  --surface: #2f2f2f;
+  --hover: #2a2a2a;
+  --selected: #383838;
+  --text: #ececec;
+  --muted: #b4b4b4;
+  --subtle: #aaaaaa;
+  --border: #383838;
+  --control: #8d8d8d;
+  --accent: #ffffff;
+  --accent-hover: #d9d9d9;
+  --accent-ink: #0d0d0d;
+  --unread: #ffffff;
+  --selection-bg: #4b4b4b;
+  --selection-text: #ffffff;
+  --error: #f2938c;
+  --error-bg: #3c2321;
+  --warning: #e0b66a;
+  --warning-bg: #352b1b;
+  --success: #7bc796;
+  --success-bg: #1d3225;
+  --overlay: #000000a6;
+  --syntax-keyword: #ff8c98;
+  --syntax-string: #7bd8cb;
+  --syntax-literal: #84b4ff;
+  --syntax-name: #c5a3f8;
+  --syntax-invalid: #f2938c;
+  --syntax-tag: #7bc796;
 }
 
 /* Sakura: cherry blossom. Pinks on blush white; at night, pink on black. */

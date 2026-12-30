@@ -1,0 +1,309 @@
+/*
+ * Codex: the visual rhythm of OpenAI's coding workspace, adapted to River Pilot.
+ * Colours live beside the other palettes in themes.css. These rules change only
+ * presentation: all thread, tool, document and composer behaviour stays intact.
+ */
+
+:root[data-palette='codex'] {
+  --column-width: 768px;
+  --column-inset: 32px;
+  --pane-header-height: 46px;
+  --tab-strip-height: 46px;
+  --tab-height: 32px;
+}
+
+/* Quiet monochrome chrome. separators remain hit-testable while their lines
+   disappear until the pointer or keyboard is on them. */
+:root[data-palette='codex'] :is(.title-bar, .status-bar) {
+  background: var(--sidebar);
+  border-color: transparent;
+}
+:root[data-palette='codex'] .thread-header {
+  border-bottom-color: transparent;
+}
+:root[data-palette='codex'] .thread-header h1 {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+:root[data-palette='codex'] :is(.splitter, .split-divider, .document-outline-divider) {
+  transition: background-color 120ms ease;
+}
+:root[data-palette='codex'] .splitter[aria-label='Resize sidebar'] {
+  background: transparent;
+}
+:root[data-palette='codex']
+  :is(.splitter, .split-divider, .document-outline-divider):is(
+    :hover,
+    :active,
+    :focus-visible,
+    [data-dragging]
+  ) {
+  background: var(--control);
+}
+:root[data-palette='codex'] button,
+:root[data-palette='codex'] input,
+:root[data-palette='codex'] select,
+:root[data-palette='codex'] textarea {
+  border-radius: 8px;
+}
+:root[data-palette='codex'] .window-control {
+  border-radius: 0;
+}
+
+/* Sidebar: navigation first, almost no boxes. */
+:root[data-palette='codex'] .sidebar-top {
+  gap: 8px;
+  padding: 10px 10px 8px;
+}
+:root[data-palette='codex'] nav {
+  padding: 0 10px;
+}
+:root[data-palette='codex'] .new-thread-row {
+  border-radius: 9px;
+  background: var(--accent);
+}
+:root[data-palette='codex'] .new-thread {
+  min-height: 36px;
+  padding: 8px 10px;
+  border-radius: 9px 0 0 9px;
+  color: var(--accent-ink);
+  font-size: 13px;
+  font-weight: 550;
+}
+:root[data-palette='codex'] .new-thread svg,
+:root[data-palette='codex'] .new-thread kbd {
+  color: var(--accent-ink);
+}
+:root[data-palette='codex'] .new-thread-options {
+  width: 32px;
+  border-left-color: color-mix(in srgb, var(--accent-ink) 22%, transparent);
+  border-radius: 0 9px 9px 0;
+  color: var(--accent-ink);
+}
+:root[data-palette='codex'] :is(.new-thread, .new-thread-options):hover {
+  background: var(--accent-hover);
+}
+:root[data-palette='codex'] .thread-search {
+  border-color: transparent;
+  background: transparent;
+  font-size: 12px;
+}
+:root[data-palette='codex'] .thread-search:focus-within {
+  border-color: var(--border);
+  background: var(--surface);
+}
+:root[data-palette='codex'] .thread-row {
+  margin-bottom: 2px;
+  border-radius: 8px;
+}
+:root[data-palette='codex'] .thread-row.selected {
+  background: var(--surface);
+}
+:root[data-palette='codex'] .thread-row:not(.selected):is(:hover, :focus-within) {
+  background: var(--hover);
+}
+:root[data-palette='codex'] .thread-row .thread-select {
+  min-height: 36px;
+  padding: 6px 9px;
+}
+:root[data-palette='codex'] .thread-label strong {
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: -0.005em;
+}
+:root[data-palette='codex'] .thread-row.selected .thread-label strong {
+  font-weight: 550;
+}
+:root[data-palette='codex'] :is(.thread-meta, .thread-pr-count, .thread-sim-count) {
+  font-size: 11px;
+}
+:root[data-palette='codex'] .thread-actions button {
+  border-radius: 7px;
+}
+:root[data-palette='codex'] .sidebar .section-toggle {
+  margin-top: 10px;
+  padding: 8px 9px;
+  border-top: 0;
+  border-radius: 8px;
+  color: var(--subtle);
+  font-size: 10px;
+  font-weight: 550;
+  letter-spacing: 0.04em;
+}
+
+/* Warps become folders rather than coloured cards. Their own names, accents,
+   custom thread styles and drag targets still survive. */
+:root[data-palette='codex'] .warp:not(.drop-target),
+:root[data-palette='codex']:not([data-theme='dark']) .warp:not(.drop-target) {
+  margin: 10px 0 6px;
+  padding: 0;
+  border-color: transparent;
+  border-radius: 0;
+  background: transparent;
+}
+:root[data-palette='codex'] .warp-header {
+  min-height: 26px;
+  padding: 5px 9px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  text-transform: none;
+}
+:root[data-palette='codex'] .warp-name {
+  color: var(--warp-name-color, var(--text));
+}
+:root[data-palette='codex'] .sidebar-warp-frame {
+  display: none;
+}
+:root[data-palette='codex'] .warp.drop-target {
+  border-color: var(--control);
+  border-radius: 8px;
+  background: var(--hover);
+}
+
+/* One centred reading column. Assistant answers sit directly on the canvas;
+   only the person's message carries a bubble. */
+:root[data-palette='codex'] .messages {
+  padding-top: 24px;
+  padding-bottom: 24px;
+}
+:root[data-palette='codex'] .messages-content > .message {
+  padding-bottom: 28px;
+}
+:root[data-palette='codex'] .message-label {
+  display: none;
+}
+:root[data-palette='codex'] .message.assistant {
+  --assistant-indent: 0px;
+}
+:root[data-palette='codex'] .message:is(.user, .peer) .bubble {
+  max-width: 76%;
+  padding: 10px 16px;
+  border-radius: 18px;
+  background: var(--surface);
+}
+:root[data-palette='codex'] .message:is(.user, .peer) .user-text {
+  line-height: 1.6;
+}
+:root[data-palette='codex'] .message.assistant.conclusion {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+:root[data-palette='codex'] .messages-content > .message.assistant.answer-card {
+  margin-bottom: 28px;
+  padding: 2px 0 2px 14px;
+  border: 0;
+  border-left: 2px solid var(--unread);
+  border-radius: 0;
+  background: transparent;
+}
+:root[data-palette='codex'] .answer-label {
+  font-size: 11px;
+}
+:root[data-palette='codex'] .message pre,
+:root[data-palette='codex'] .inline-diff,
+:root[data-palette='codex'] .run-block {
+  border-radius: 10px;
+}
+:root[data-palette='codex'] .work-content:has(> .work-close) {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+}
+:root[data-palette='codex'] .work-timestamp {
+  font-size: 11px;
+}
+
+/* The composer is the one generous, elevated object on the page. */
+:root[data-palette='codex'] .composer {
+  margin-bottom: 16px;
+  border-color: transparent;
+  border-radius: 20px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border);
+}
+:root[data-palette='codex'] .composer:focus-within {
+  box-shadow: 0 0 0 1px var(--control);
+}
+:root[data-palette='codex'] .composer-controls {
+  gap: 5px;
+  padding: 11px 11px 0;
+}
+:root[data-palette='codex'] .composer-controls :is(button, select) {
+  border-color: transparent;
+  background: transparent;
+}
+:root[data-palette='codex'] .composer-controls :is(button, select):hover:not(:disabled) {
+  background: var(--hover);
+}
+:root[data-palette='codex'] .model-button {
+  border-radius: 9px;
+  font-size: 12px;
+}
+:root[data-palette='codex'] .composer textarea {
+  min-height: calc(1.6em + 34px);
+  padding: 13px 16px;
+}
+:root[data-palette='codex'] .composer-footer {
+  padding: 0 11px 11px;
+}
+:root[data-palette='codex'] .composer-footer .attach {
+  margin-right: auto;
+}
+:root[data-palette='codex'] .composer-footer .round {
+  width: 30px;
+  height: 30px;
+}
+:root[data-palette='codex'] .composer-footer .send {
+  border-color: var(--accent);
+}
+:root[data-palette='codex'] .composer-footer .send:disabled {
+  border-color: var(--border);
+  background: var(--hover);
+  color: var(--subtle);
+  opacity: 1;
+}
+:root[data-palette='codex'] .composer-footer .stop {
+  border-color: var(--control);
+}
+
+/* Documents and floating surfaces share the same softened geometry. */
+:root[data-palette='codex'] :is(.document-path, .reader-header) {
+  border-bottom-color: transparent;
+}
+:root[data-palette='codex'] .document-pane {
+  border-left-color: transparent;
+}
+:root[data-palette='codex'] .document-body {
+  padding-top: 20px;
+}
+:root[data-palette='codex']
+  :is(
+    .context-menu,
+    .pane-menu [role='menu'],
+    .host-menu,
+    .palette,
+    .file-picker,
+    .tab-search,
+    .slash-completer,
+    .running-popover,
+    .thread-pr-popover,
+    .context-usage,
+    .chat-find,
+    .thread-tooltip,
+    .modal
+  ) {
+  border-color: var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 12px 36px var(--overlay);
+}
+:root[data-palette='codex'] :is(.approval-card, .question-panel, .thread-grants, .plan-strip) {
+  border-radius: 14px;
+}
+:root[data-palette='codex'] .status-bar {
+  font-size: 11px;
+}

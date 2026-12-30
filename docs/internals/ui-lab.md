@@ -8,7 +8,8 @@ that origin: opening a scene clears its local and session storage.
 - **Scenes** groups full windows by feature. Search for a name or state, then
   pick a palette, mode and width. Open a card and go back to return to the
   filtered list. For example, `lab.html?scene=brief&theme=light&palette=mac`
-  opens a Markdown brief. `themes` opens Appearance, `phones` opens Phones,
+  opens a Markdown brief. `lab.html?scene=turn&theme=dark&palette=codex` checks the Codex
+conversation, work log and composer. `themes` opens Appearance, `phones` opens Phones,
   and `settings-keys` opens Keyboard without stepping through General first.
 - **Components** renders production controls in isolation. Try
   `lab.html?components=1&q=approval` to work through sample requests. Reset

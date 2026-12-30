@@ -5,7 +5,7 @@ threads.
 
 ## Themes
 
-**Settings → Appearance → Theme** chooses a palette: Mac (the default), River Pilot,
+**Settings → Appearance → Theme** chooses a palette: Codex (the default), Mac, River Pilot,
 Sakura, Clearwater, or Genesis. Setup offers the same choice, under the working folder
 it asks for. Each theme is shown as the window in miniature, drawn in that
 theme's colours and the current mode. Pointing at a theme shows it on the
@@ -14,7 +14,11 @@ whole window; clicking keeps it. Every theme has a light and a dark:
 in the window's local storage), like the mode. [Your own theme](#your-own-theme)
 adds to the list from a file.
 
-Mac and Sakura are drawn on glass; River Pilot, Clearwater and Genesis are solid
+This personalized build chooses Codex once when it first opens, including for a window
+that had Mac's factory default saved. Choosing Mac or any other theme afterwards is
+respected; the introduction does not run again.
+
+Mac and Sakura are drawn on glass; River Pilot, Codex, Clearwater and Genesis are solid
 (`glass` in `palettes`, `apps/desktop/src/colorTheme.ts`, sets `data-glass`). On glass,
 menus, popovers, tooltips and dialogs are translucent and blur what is under
 them. On macOS the title bar, the thread list and the status bar also show the
@@ -27,6 +31,16 @@ Sakura is cherry blossom: pinks on blush white, and in dark, pink on black.
 The grounds are black, and pink carries the accent, the lines, the fills and
 the quieter text. A branch with a few blossoms is drawn at the foot of the
 thread list (`apps/desktop/src/sakura.svg`), behind whatever is there.
+
+Codex brings OpenAI's coding-workspace restraint to the window, without copying its
+branding or changing River Pilot's controls. Light mode pairs a white conversation
+with ChatGPT's pale sidebar; dark mode uses its #171717 / #212121 / #2f2f2f grounds.
+Thread rows and warps lose their card outlines, replies sit directly on the canvas,
+and only the person's message gets a rounded bubble. The composer is the single
+raised object: a 20px rounded surface with quiet model controls, attachment on the
+left and a circular Send on the right. Window dividers stay functional but fade
+until hovered or focused. Its colours are in `themes.css`; its geometry is
+`apps/desktop/src/codex.css`.
 
 Clearwater is one quiet ground: the thread list, the panes and the
 conversation share the canvas, white in light and a near-black grey in dark,
@@ -149,7 +163,7 @@ A theme is values for the colour variables in `apps/desktop/src/style.css` and l
 (`apps/desktop/src/themes.css`): surfaces, text, the accent, the edge of a control, the
 state colours, and where a theme needs them, code colours. The glass,
 Sakura's blossoms and Clearwater's lines and warps are the only
-rules in the file that are not values; Genesis's are in `sortie.css`.
+rules in the file that are not values; Codex's geometry and Genesis's are in `codex.css` and `sortie.css`.
 `apps/desktop/tests/theme-contrast.test.ts` measures every text pair the window draws in
 each theme and mode at 4.5:1, and the edge of a control at 3:1. Each block
 names `.theme-swatch` beside the root, which is how a miniature wears its own
@@ -240,7 +254,7 @@ One colour is not a hex, rgb(), hsl() or oklch() colour. It is dark.canvas.`
 The same list names a theme's pairs that are below the bar the built-in
 themes are held to, text at 4.5:1 and the edge of a control at 3:1, counting
 only pairs the file has a hand in. That theme still loads. If the chosen
-theme's file goes, the window returns to Mac, and to the theme when the file
+theme's file goes, the window returns to Codex, and to the theme when the file
 is back.
 
 A file sets colours and nothing else. River Pilot reads each colour and sets its own

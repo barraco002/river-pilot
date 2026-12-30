@@ -7,7 +7,9 @@ const app = resolve(import.meta.dirname, '..');
 const repo = resolve(app, '../..');
 
 function run(command, args, env = process.env) {
-  return execFileSync(command, args, { cwd: app, env, stdio: 'inherit' });
+  // pnpm is a .cmd shim on Windows, which Node cannot execute without a shell.
+  const shell = process.platform === 'win32' && command === 'pnpm';
+  return execFileSync(command, args, { cwd: app, env, stdio: 'inherit', shell });
 }
 
 function targetDirectory() {

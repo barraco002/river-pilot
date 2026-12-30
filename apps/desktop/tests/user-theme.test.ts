@@ -11,7 +11,7 @@ import {
 } from '../src/userTheme';
 
 const css = (file: string) =>
-  `\n${readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')}`;
+  `\n${readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n')}`;
 
 /** `--name: value` pairs of the block whose first selector is exactly `selector`. */
 function block(sheet: string, selector: string): Record<string, string> {

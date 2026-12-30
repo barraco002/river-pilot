@@ -15,8 +15,9 @@ function block(css: string, selector: string): Record<string, string> {
   );
 }
 
-const base = `\n${readFileSync(baseStyle, 'utf8')}`;
-const themes = paletteStyles.map((file) => `\n${readFileSync(file, 'utf8')}`).join('');
+const cssText = (file: string) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+const base = `\n${cssText(baseStyle)}`;
+const themes = paletteStyles.map((file) => `\n${cssText(file)}`).join('');
 describe.each(palettes.filter(({ id }) => id !== 'river-pilot'))('$name', ({ id, forcedMode }) => {
   const light = block(themes, `:root[data-palette='${id}']`);
   const dark = block(themes, `:root[data-palette='${id}'][data-theme='dark']`);

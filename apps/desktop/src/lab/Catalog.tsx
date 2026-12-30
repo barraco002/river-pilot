@@ -10,6 +10,7 @@ import '../settings.css';
 import '../answer.css';
 import '../themes.css';
 import '../sortie.css';
+import '../codex.css';
 import './catalog.css';
 
 export const groups: Record<string, SceneName[]> = {

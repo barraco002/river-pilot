@@ -36,6 +36,7 @@ import './sidebar-focus.css';
 import './themes.css';
 import './share.css';
 import './sortie.css';
+import './codex.css';
 import './userthemes.css';
 
 export function mount() {

@@ -839,6 +839,12 @@
 :root[data-palette='clearwater'][data-theme='dark'] .how-taken {
   background-image: url('./setup/clearwater-dark.webp');
 }
+:root[data-palette='codex'] .how-taken {
+  background-image: url('./setup/codex-light.webp');
+}
+:root[data-palette='codex'][data-theme='dark'] .how-taken {
+  background-image: url('./setup/codex-dark.webp');
+}
 :root[data-palette='sortie'] .how-taken {
   background-image: url('./setup/sortie-light.webp');
 }

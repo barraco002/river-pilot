@@ -132,7 +132,7 @@ try {
     $installerExe = Join-Path $bundleDir $InstallerExeName
     $bundleJsonPath = Join-Path $bundleDir "bundle.json"
 
-    foreach ($file in @($desktopExe, $daemonExe, $installerExe, (Join-Path $bundleDir "THIRD-PARTY-NOTICES.txt"), $bundleJsonPath)) {
+    foreach ($file in @($desktopExe, $daemonExe, $installerExe, (Join-Path $bundleDir "THIRD-PARTY-NOTICES.txt"), $bundleJsonPath, (Join-Path $bundleDir "WebView2Loader.dll"))) {
         if (-not (Test-Path -LiteralPath $file)) {
             throw "Missing file inside Windows portable bundle: $file"
         }
@@ -167,7 +167,8 @@ try {
         (Join-Path $tarBundleDir $DaemonExeName),
         (Join-Path $tarBundleDir $InstallerExeName),
         (Join-Path $tarBundleDir "THIRD-PARTY-NOTICES.txt"),
-        (Join-Path $tarBundleDir "bundle.json")
+        (Join-Path $tarBundleDir "bundle.json"),
+        (Join-Path $tarBundleDir "WebView2Loader.dll")
     )) {
         if (-not (Test-Path -LiteralPath $file)) {
             throw "Updater archive $tarGz missing required installed-layout entry: $file"

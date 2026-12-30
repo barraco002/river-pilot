@@ -17,7 +17,7 @@ const available = [
   {
     id: 'mac',
     name: 'Mac',
-    about: 'macOS greys and the system blue, on glass. The default.',
+    about: 'macOS greys and the system blue, on glass.',
     glass: true,
   },
   { id: 'river-pilot', name: 'River Pilot', about: 'Graphite and ink, solid.', glass: false },
@@ -26,6 +26,12 @@ const available = [
     name: 'Sakura',
     about: 'Cherry blossom: pinks by day, pink on black by night.',
     glass: true,
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    about: 'OpenAI-inspired monochrome, quiet thread rows and a generous rounded composer.',
+    glass: false,
   },
   {
     id: 'clearwater',
@@ -58,6 +64,8 @@ const chosenUserTheme = (choice: string) =>
   choice.startsWith(USER) ? userTheme(choice.slice(USER.length)) : undefined;
 
 const KEY = 'river-pilot-palette';
+const DEFAULT_PALETTE: Palette = 'codex';
+const CODEX_DEFAULT_INTRODUCED = 'river-pilot-codex-default-v1';
 
 /** The saved choice, if it is a theme this window has: a built-in one, or a file still in the folder. */
 export function savedPalette(): ThemeChoice | null {
@@ -66,9 +74,20 @@ export function savedPalette(): ThemeChoice | null {
   return palettes.find((palette) => palette.id === saved)?.id ?? null;
 }
 
-/** The saved choice, or Mac: the theme a new install opens in, and the one a deleted file leaves. */
+/**
+ * This customization chooses Codex once, including when the previous window
+ * used Mac's factory default. Any explicit choice made afterwards is kept.
+ */
 export function currentPalette(): ThemeChoice {
-  return savedPalette() ?? 'mac';
+  if (localStorage.getItem(CODEX_DEFAULT_INTRODUCED) === null) {
+    const saved = localStorage.getItem(KEY);
+    localStorage.setItem(CODEX_DEFAULT_INTRODUCED, '1');
+    if (saved === null || saved === 'mac') {
+      localStorage.setItem(KEY, DEFAULT_PALETTE);
+      return DEFAULT_PALETTE;
+    }
+  }
+  return savedPalette() ?? DEFAULT_PALETTE;
 }
 
 /** The palette currently applied to the window (including hover previews). */
@@ -118,7 +137,7 @@ function wearColors(choice: ThemeChoice) {
 /**
  * River Pilot is the stylesheet's own values, so it is the absence of the attribute.
  * `data-palette` names the built-in theme whose colours and rules apply, and
- * `data-glass` is set while the theme is drawn on glass: River Pilot and Clearwater
+ * `data-glass` is set while the theme is drawn on glass: River Pilot, Codex and Clearwater
  * are solid. A user's theme is River Pilot with its own colours over it, and is on
  * glass only when its file asks: `data-palette='user'` then takes the glass
  * and no colours.

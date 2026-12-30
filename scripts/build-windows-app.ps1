@@ -329,12 +329,26 @@ try {
         # absolute resource and icon paths (on the workspace drive) and optional
         # Tauri signCommand so wrapper desktop crates depending on `river-pilot`
         # resolve TAURI_CONFIG identically from both crates.
+        # WebView2Loader.dll is imported before Tauri creates a window. Ship the
+        # same loader beside river-pilot.exe instead of relying on a build machine's
+        # PATH or an installed browser runtime directory.
+        $cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+        $loaderPattern = Join-Path $cargoHome 'registry\src\*\webview2-com-sys-*\x64\WebView2Loader.dll'
+        $loaderCandidates = @(Get-ChildItem -Path $loaderPattern -File -ErrorAction SilentlyContinue)
+        if ($loaderCandidates.Count -eq 0) {
+            throw "WebView2Loader.dll was not found under $cargoHome\registry\src"
+        }
+        $webview2Loader = $loaderCandidates | Sort-Object -Property @{ Expression = { [version]$_.Directory.Parent.Name.Replace('webview2-com-sys-', '') } } | Select-Object -Last 1
+        $stagedWebView2Loader = Join-Path $resourcesDir 'WebView2Loader.dll'
+        Copy-Item -LiteralPath $webview2Loader.FullName -Destination $stagedWebView2Loader -Force
+
         $overrideConfig = Join-Path $stageDir "tauri.windows.override.json"
         $resourcesMap = [ordered]@{
             $stagedDaemon    = $daemonExeName
             $stagedInstaller = $installerExeName
             $noticesPath     = "THIRD-PARTY-NOTICES.txt"
             $bundleJsonPath  = "bundle.json"
+            $stagedWebView2Loader = "WebView2Loader.dll"
         }
         $iconDir = (Resolve-Path -LiteralPath (Join-Path $tauriDir $IconPrefix)).Path
         $windowsBundle = [ordered]@{
@@ -416,6 +430,7 @@ try {
         Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $portableBundle $ExeName)
         Copy-Item -LiteralPath $stagedDaemon -Destination (Join-Path $portableBundle $daemonExeName)
         Copy-Item -LiteralPath $stagedInstaller -Destination (Join-Path $portableBundle $installerExeName)
+        Copy-Item -LiteralPath $stagedWebView2Loader -Destination (Join-Path $portableBundle 'WebView2Loader.dll')
         Copy-Item -LiteralPath $noticesPath -Destination (Join-Path $portableBundle "THIRD-PARTY-NOTICES.txt")
         Copy-Item -LiteralPath $bundleJsonPath -Destination (Join-Path $portableBundle "bundle.json")
 

@@ -100,7 +100,8 @@ test("a user's theme sets its colours for the mode showing, and River Pilot's sh
 });
 
 test('a theme is solid unless its file asks for glass', async () => {
-  // The window opened in Mac, on glass.
+  // Start on glass explicitly; the test is about switching away from it.
+  applyPalette('mac');
   await answered();
   expect('vibrancy' in root.dataset).toBe(true);
   applyPalette(userPalette('dusk.json'));
@@ -128,7 +129,7 @@ test('a built-in theme wears none of the colours the last theme set', () => {
   expect(root.hasAttribute('data-palette')).toBe(false);
 });
 
-test('the choice opens the next window before the folder is listed, and Mac replaces a file that has gone', async () => {
+test('the choice opens the next window before the folder is listed, and Codex replaces a file that has gone', async () => {
   choosePalette(userPalette('dusk.json'));
   // A new window: nothing listed yet, only what this one kept.
   vi.resetModules();
@@ -141,14 +142,14 @@ test('the choice opens the next window before the folder is listed, and Mac repl
 
   folderHolds(text('pane.json', pane));
   await store.refreshUserThemes();
-  expect(next.currentPalette()).toBe('mac');
-  expect(root.dataset.palette).toBe('mac');
+  expect(next.currentPalette()).toBe('codex');
+  expect(root.dataset.palette).toBe('codex');
   expect(inline()).toEqual({});
   expect(debugErrors()).toEqual([]);
 
-  // The window after that opens in Mac, not in the theme whose file went.
+  // The window after that opens in Codex, not in the theme whose file went.
   vi.resetModules();
-  expect((await import('../src/colorTheme')).currentPalette()).toBe('mac');
+  expect((await import('../src/colorTheme')).currentPalette()).toBe('codex');
 });
 
 test('a file edited while it is chosen changes the window when the folder is listed again', async () => {
@@ -173,7 +174,7 @@ test('a file that is not a theme is listed with its reason and sets nothing', as
     { file: 'half.json', problem: 'not_json' },
     { file: 'huge.json', problem: 'too_large' },
   ]);
-  expect(currentPalette()).toBe('mac');
+  expect(currentPalette()).toBe('codex');
   expect(root.getAttribute('style') ?? '').toBe('');
   expect(document.querySelectorAll('style')).toHaveLength(0);
   expect(debugErrors()).toEqual([]);
@@ -203,13 +204,15 @@ test("the picker shows the user's themes after the built-in ones, each in its ow
   ]);
   expect(localStorage.getItem('river-pilot-palette')).toBe('user:dusk.json');
 
-  // Its file goes: the tile goes with it and Mac is the choice.
+  // Its file goes: the tile goes with it and Codex is the choice.
   folderHolds(text('pane.json', pane));
   await act(async () => refreshUserThemes());
   const left = [...container.querySelectorAll('[role=radio]')];
   expect(left.map((tile) => tile.textContent).at(-1)).toBe('Pane');
   expect(left).toHaveLength(palettes.length + 1);
-  expect(left[0].getAttribute('aria-checked')).toBe('true');
+  expect(left.find((tile) => tile.textContent === 'Codex')?.getAttribute('aria-checked')).toBe(
+    'true',
+  );
 });
 
 test('Appearance names the folder, the files that are not themes and the faint pairs, and reads the folder again on focus', async () => {
