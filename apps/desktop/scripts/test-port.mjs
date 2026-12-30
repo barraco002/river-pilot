@@ -15,6 +15,19 @@ export function ephemeralStart() {
     if (first.status !== 0) throw new Error(`sysctl net.inet.ip.portrange.first: ${first.stderr}`);
     return Number(first.stdout.trim());
   }
+  if (process.platform === 'win32') {
+    const range = spawnSync('netsh.exe', ['int', 'ipv4', 'show', 'dynamicport', 'tcp'], {
+      encoding: 'utf8',
+    });
+    if (range.status !== 0) {
+      throw new Error(`netsh dynamicport tcp: ${range.error?.message ?? range.stderr}`);
+    }
+    const start = Number(range.stdout.match(/:\s*(\d+)/)?.[1]);
+    if (!Number.isInteger(start) || start < 1 || start > 65_535) {
+      throw new Error(`Unrecognized Windows dynamic port range: ${range.stdout}`);
+    }
+    return start;
+  }
   throw new Error(`No ephemeral port range known for ${process.platform}`);
 }
 
